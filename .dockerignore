@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+__pycache__
+*.pyc
+*.pyo
+README.md
+AGENTS.md
+RESEARCH.md
+Caddyfile
+interaction_model.json

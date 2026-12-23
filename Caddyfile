@@ -1,0 +1,5 @@
+# Replace YOUR_DOMAIN with a domain pointing to your Oracle VPS public IP.
+# Caddy automatically provisions and renews a valid Let's Encrypt TLS cert on port 443.
+YOUR_DOMAIN {
+    reverse_proxy 127.0.0.1:3091
+}

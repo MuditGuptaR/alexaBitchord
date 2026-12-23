@@ -1,0 +1,23 @@
+services:
+  alexa-stereo-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      # Loopback-only binding for cloudflared or Caddy (never exposed on public 0.0.0.0)
+      - "${BIND_ADDR:-127.0.0.1}:${HOST_PORT:-3091}:8080"
+    expose:
+      - "8080"
+    environment:
+      BIND_HOST: 0.0.0.0
+      PORT: 8080
+      SECRET_TOKEN: ${SECRET_TOKEN:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      AUDIO_FILE: ${AUDIO_FILE:-/app/audio/test.mp3}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
