@@ -376,6 +376,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         nxt = state.pick_next_index(auto=False)
         if nxt is None:
             raise HTTPException(status_code=400, detail="No ready next track")
+        # Prefer low-rate-limit /api/np/command when our skill is actively playing
+        if state.is_playing and state.active_alexa_token:
+            if await bridge.trigger_next(state.target_device_id):
+                return {"ok": True, "track_id": state.queue[nxt], "triggered_alexa": True, "alexa_error": ""}
         track, triggered = await trigger_and_sync_play(state.queue[nxt], 0)
         return {
             "ok": True,
@@ -386,6 +390,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/control/previous", dependencies=[Depends(require_api_token)])
     async def api_control_previous() -> dict[str, Any]:
+        if state.is_playing and state.active_alexa_token:
+            if await bridge.trigger_previous(state.target_device_id):
+                cur = state.current_track()
+                return {"ok": True, "track_id": cur.id if cur else None, "triggered_alexa": True, "alexa_error": ""}
         if state.effective_offset_ms() > 5000 and state.current_track() is not None:
             target = state.current_track()
             assert target is not None

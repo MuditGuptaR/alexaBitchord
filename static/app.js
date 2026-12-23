@@ -435,7 +435,12 @@
     const vol = Number(els.volumeBar.value);
     els.volumeValue.textContent = `${vol}%`;
     clearTimeout(volumeTimer);
-    volumeTimer = setTimeout(() => runControl("/api/control/volume", { volume: vol }), 220);
+    volumeTimer = setTimeout(() => runControl("/api/control/volume", { volume: vol }), 500);
+  });
+  els.volumeBar.addEventListener("change", () => {
+    const vol = Number(els.volumeBar.value);
+    clearTimeout(volumeTimer);
+    runControl("/api/control/volume", { volume: vol });
   });
 
   els.deviceSelect.addEventListener("change", () => {
