@@ -17,7 +17,13 @@ from app.alexa_bridge import diagnose_cookie_keys, parse_imported_auth
 from app.alexa_skill import handle_alexa_payload
 from app.media_store import MediaStore, Track, parse_byte_range
 from app.state import PlayerState
-from app.verifier import AlexaRequestVerifier, AlexaVerificationError
+from datetime import datetime, timedelta, timezone
+from app.verifier import (
+    AlexaRequestVerifier,
+    AlexaVerificationError,
+    validate_cert_chain_url,
+    verify_timestamp,
+)
 
 
 def _make_ready_track(store: MediaStore, track_id: str, size: int, last_used: float) -> Track:
@@ -102,6 +108,26 @@ class TestVerifier(unittest.TestCase):
             v.verify_and_parse({}, bad)
         with self.assertRaises(AlexaVerificationError):
             v.verify_and_parse({}, b"not-json")
+
+    def test_cert_url_and_timestamp_validation(self) -> None:
+        validate_cert_chain_url("https://s3.amazonaws.com/echo.api/echo-api-cert-15-ats.pem")
+        validate_cert_chain_url("https://s3.amazonaws.com:443/echo.api/echo-api-cert.pem")
+        for bad_url in (
+            "http://s3.amazonaws.com/echo.api/cert.pem",
+            "https://evil.example.com/echo.api/cert.pem",
+            "https://s3.amazonaws.com:8443/echo.api/cert.pem",
+            "https://s3.amazonaws.com/echo.api/../other/cert.pem",
+            "https://s3.amazonaws.com/other/cert.pem",
+        ):
+            with self.assertRaises(AlexaVerificationError):
+                validate_cert_chain_url(bad_url)
+
+        now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        ok_ts = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+        old_ts = (now - timedelta(seconds=200)).isoformat().replace("+00:00", "Z")
+        verify_timestamp({"request": {"timestamp": ok_ts}}, now=now)
+        with self.assertRaises(AlexaVerificationError):
+            verify_timestamp({"request": {"timestamp": old_ts}}, now=now)
 
 
 class TestStateAndAlexaRouting(unittest.TestCase):

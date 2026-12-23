@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -170,7 +171,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if len(raw_body) > 1_048_576:
             raise HTTPException(status_code=413, detail="payload too large")
         try:
-            payload = verifier.verify_and_parse(dict(request.headers), raw_body)
+            payload = await asyncio.to_thread(
+                verifier.verify_and_parse, dict(request.headers), raw_body
+            )
         except AlexaVerificationError as exc:
             print(f"[alexa] verification failed: {exc}")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
