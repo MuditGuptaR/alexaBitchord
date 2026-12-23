@@ -91,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         amazon_domain=cfg.amazon_domain,
         locale=cfg.alexa_locale,
         skill_invocation=cfg.skill_invocation,
+        skill_id=cfg.alexa_skill_id,
         pause_text_command=cfg.pause_text_command,
     )
     verifier = AlexaRequestVerifier(
@@ -333,12 +334,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/control/play", dependencies=[Depends(require_api_token)])
     async def api_control_play(body: ControlPlayBody) -> dict[str, Any]:
-        target_id = body.track_id
-        if target_id is None:
-            cur = state.current_track()
+        cur = state.current_track()
+        resuming_same = False
+        if body.track_id is None:
             if cur and cur.status == "ready":
                 target_id = cur.id
                 offset = body.offset_ms if body.offset_ms > 0 else state.effective_offset_ms()
+                resuming_same = body.offset_ms == 0 and bool(state.active_alexa_token) and not state.is_playing
             else:
                 nxt = state.pick_next_index(auto=False)
                 if nxt is None:
@@ -346,7 +348,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 target_id = state.queue[nxt]
                 offset = 0
         else:
+            target_id = body.track_id
             offset = max(0, body.offset_ms)
+
+        if resuming_same and await bridge.trigger_resume_np(state.target_device_id):
+            state.prepare_play_track(target_id, offset_ms=offset)
+            await broadcast_all()
+            return {"ok": True, "track_id": target_id, "triggered_alexa": True, "alexa_error": ""}
 
         try:
             track, triggered = await trigger_and_sync_play(target_id, offset)

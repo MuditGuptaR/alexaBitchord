@@ -91,12 +91,14 @@ class AlexaBridge:
         amazon_domain: str,
         locale: str,
         skill_invocation: str,
+        skill_id: str = "",
         pause_text_command: str = "pause",
     ) -> None:
         self.auth_file = auth_file
         self.amazon_domain = amazon_domain
         self.locale = locale
         self.skill_invocation = skill_invocation
+        self.skill_id = skill_id
         self.pause_text_command = pause_text_command
 
         self._login: Any = None
@@ -111,6 +113,7 @@ class AlexaBridge:
         self._last_error: str = ""
         self._last_checked: float = 0.0
         self._last_behavior_ts: float = 0.0
+        self._behavior_cooldown_until: float = 0.0
         self._lock = asyncio.Lock()
 
     def status(self) -> dict[str, Any]:
@@ -495,8 +498,14 @@ class AlexaBridge:
         if not self._connected:
             raise RuntimeError("Alexa bridge not connected")
 
-        # Gentle pacing reduces Amazon /api/behaviors/preview 429 throttling
         now = time.monotonic()
+        if now < self._behavior_cooldown_until:
+            wait_left = int(self._behavior_cooldown_until - now) + 1
+            raise RuntimeError(
+                f"Alexa API 429 cooldown ({wait_left}s left). Say 'Alexa, open {self.skill_invocation}' to start by voice."
+            )
+
+        # Gentle pacing reduces Amazon /api/behaviors/preview 429 throttling
         gap = 1.5 - (now - self._last_behavior_ts)
         if gap > 0:
             await asyncio.sleep(gap)
@@ -523,30 +532,26 @@ class AlexaBridge:
         headers["Content-Type"] = "application/json; charset=UTF-8"
 
         url = f"https://alexa.{domain}/api/behaviors/preview"
-        for attempt in range(2):
-            self._last_behavior_ts = time.monotonic()
-            async with session.post(url, json=body, headers=headers) as resp:
-                if resp.status in (401, 403):
-                    self._connected = False
-                    self._last_error = f"Alexa returned {resp.status}; session likely expired."
-                    raise RuntimeError(self._last_error)
-                if resp.status == 429:
-                    if attempt == 0:
-                        retry_after = resp.headers.get("Retry-After", "")
-                        try:
-                            wait_s = min(4.0, max(1.5, float(retry_after)))
-                        except ValueError:
-                            wait_s = 2.5
-                        await asyncio.sleep(wait_s)
-                        continue
-                    raise RuntimeError(
-                        "Alexa API 429: Rate exceeded. Wait 15-60s, or say 'Alexa, ask "
-                        f"{self.skill_invocation} to play' once to start."
-                    )
-                if resp.status >= 400:
-                    text = await resp.text()
-                    raise RuntimeError(f"Alexa API {resp.status}: {text[:200]}")
-                return
+        self._last_behavior_ts = time.monotonic()
+        async with session.post(url, json=body, headers=headers) as resp:
+            if resp.status in (401, 403):
+                self._connected = False
+                self._last_error = f"Alexa returned {resp.status}; session likely expired."
+                raise RuntimeError(self._last_error)
+            if resp.status == 429:
+                retry_after = resp.headers.get("Retry-After", "")
+                try:
+                    cooldown = min(120.0, max(15.0, float(retry_after)))
+                except ValueError:
+                    cooldown = 15.0
+                self._behavior_cooldown_until = time.monotonic() + cooldown
+                raise RuntimeError(
+                    f"Alexa API 429: Rate exceeded (pausing triggers {int(cooldown)}s). "
+                    f"Start once by voice: 'Alexa, open {self.skill_invocation}'."
+                )
+            if resp.status >= 400:
+                text = await resp.text()
+                raise RuntimeError(f"Alexa API {resp.status}: {text[:200]}")
 
     def _resolve_device(self, device_id: str) -> dict[str, Any]:
         if device_id and device_id in self._devices_by_id:
@@ -576,7 +581,37 @@ class AlexaBridge:
                 self._last_error = str(exc)
                 return False
 
+    async def trigger_resume_np(self, device_id: str) -> bool:
+        return await self._post_np_command(device_id, {"type": "PlayCommand"})
+
     async def trigger_play(self, device_id: str) -> bool:
+        # Prefer direct SkillConnections.Launch by skill ID (no NLU/song collisions)
+        if self.skill_id:
+            async with self._lock:
+                if not self._connected:
+                    self._last_error = "Alexa bridge not connected; use voice command."
+                    return False
+                try:
+                    dev = self._resolve_device(device_id)
+                    payload = {
+                        "locale": self.locale,
+                        "customerId": str(dev.get("deviceOwnerCustomerId") or self._customer_id),
+                        "targetDevice": {
+                            "deviceType": str(dev.get("deviceType") or ""),
+                            "deviceSerialNumber": str(dev.get("serialNumber") or ""),
+                        },
+                        "connectionRequest": {
+                            "uri": f"connection://AMAZON.Launch/{self.skill_id}",
+                            "input": {},
+                        },
+                    }
+                    await self._post_sequence(dev, "Alexa.Operation.SkillConnections.Launch", payload)
+                    return True
+                except Exception as exc:
+                    msg = str(exc)
+                    self._last_error = msg
+                    if "429" in msg or "expired" in msg:
+                        return False
         return await self.send_text_command(device_id, f"ask {self.skill_invocation} to play")
 
     async def trigger_pause(self, device_id: str) -> bool:
