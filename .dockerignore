@@ -5,8 +5,13 @@
 __pycache__
 *.pyc
 *.pyo
+*.pickle
+alexa_auth.json
+data
+tests
 README.md
 AGENTS.md
 RESEARCH.md
 Caddyfile
 interaction_model.json
+login_amazon.py

@@ -1,136 +1,98 @@
-# Alexa Stereo Pair `AudioPlayer` Test
+# alexaBitchord — v1 Relay & Web Test Player
 
-> **For AI agents in Antigravity IDE:** start with [AGENTS.md](AGENTS.md) for project status, constraints, and next steps ([RESEARCH.md](RESEARCH.md) holds the condensed verified findings).
+> **For AI agents:** start with [AGENTS.md](AGENTS.md) for current architecture, decisions, and next steps ([RESEARCH.md](RESEARCH.md) holds the condensed platform facts).
+>
+> **Preserved v0 harness:** the original zero-dependency stereo test server lives at git tag `v0-stereo-test`. This branch (`v1-relay`) upgrades it into the full Spotify-Connect-style relay + web test player before merging to `main` (so Coolify auto-deploy stays safe).
 
-A minimal, zero-dependency Python test skill—packaged with **Docker** (and a pre-generated 30s stereo `test.mp3` baked into the image)—to check whether **your specific Echo Stereo Pair** (and Multi-Room Music group) plays custom `AudioPlayer` HTTPS streams on **both** speakers before investing time forking BitChord.
-
-> **Dev-test note:** Request signature verification is intentionally omitted in `server.py` so the test takes minutes. Use a random `SECRET_TOKEN`, stop the container when done, and add signature verification (e.g. `ask-sdk-webservice-support`) before keeping a public endpoint running long-term.
-
----
-
-## 1. Push to a new GitHub repo
-
-Create an empty repository on GitHub (e.g. `alexa-stereo-test`), then push this folder from PowerShell:
-
-```powershell
-cd E:\Antigravity\alexa-stereo-test
-git init -b main
-git add .
-git commit -m "Initial Dockerized Alexa stereo test"
-git remote add origin https://github.com/<YOUR_USER>/<YOUR_REPO>.git
-git push -u origin main
-```
-
-Once pushed to `main`, `.github/workflows/docker.yml` also builds and publishes a multi-arch (`linux/amd64` + `linux/arm64`) image to `ghcr.io/<your_user>/<your_repo>:latest` automatically.
+## Features
+- **FastAPI + WebSocket relay** (`app/`) acting as the VPS source of truth for queue, play/pause/next/prev/seek, shuffle, repeat (`off` / `all` / `one`), volume, and target Echo device.
+- **Built-in dark web test player** (`static/`) served at `/` behind `API_TOKEN` — drag-and-drop upload, live `uploading → transcoding → ready` status, interpolated scrub bar, Echo speaker picker, volume slider, and Amazon Settings dialog.
+- **Direct pass-through + `ffmpeg` transcoding:** MP3 / M4A (AAC-LC) stream untouched; FLAC / Opus / OGG / WAV / WebM auto-transcode in the background to static **MP3 CBR 256 kbps, 44.1 kHz** for exact `Content-Length` and `206` byte-range seeking.
+- **250 MB rolling LRU cache** under `/app/data/cache` (never evicts the active or queued-next track).
+- **Bidirectional Echo sync:**
+  - Voice controls (`AudioPlayer.PlaybackStarted/Stopped/NearlyFinished/Failed` + `Next`/`Previous`/`Pause`/`Resume`/`Shuffle`/`Loop`/`Repeat`) update the web UI live over WebSocket.
+  - Auto-next uses `AudioPlayer.PlaybackNearlyFinished` → `ENQUEUE`.
+  - Phone/web Play, Skip, Seek, Pause, and Volume trigger Amazon's `Alexa.TextCommand` / `Alexa.DeviceControls.Volume` via `alexapy` (`amazon.in` / `en-IN`), with graceful voice fallback if the session cookie expires.
+- **Hardened webhook:** official Alexa request-signature and timestamp verification (`ask-sdk-webservice-support`), optional `ALEXA_SKILL_ID` pinning, separate `API_TOKEN` vs `ALEXA_WEBHOOK_TOKEN` vs per-track random stream tokens.
 
 ---
 
-## 2. Deploy on your Oracle VPS with Docker
+## 1. Deploy `v1-relay` on Coolify
 
-`Dockerfile` generates the 30-second **Left → Right → Both** stereo MP3 during build (no `ffmpeg` install needed on the VPS):
-- Seconds **0–10**: 440 Hz on **LEFT speaker only**
-- Seconds **10–20**: 660 Hz on **RIGHT speaker only**
-- Seconds **20–30**: 523 Hz on **BOTH speakers**
-
-The container binds only to loopback `127.0.0.1:3091` on the host (override with `HOST_PORT`), avoiding `2026` / `3080` / `3081` / `3090`.
-
-### Option A — Clone & build with Docker Compose (recommended)
-```bash
-git clone https://github.com/<YOUR_USER>/<YOUR_REPO>.git
-cd <YOUR_REPO>
-cp .env.example .env
-python3 -c "import secrets; print(secrets.token_urlsafe(16))"
-```
-Edit `.env` and set:
-- `SECRET_TOKEN=<generated-token>`
-- `PUBLIC_BASE_URL=https://stereo-test.yourdomain.com` *(your `cloudflared` or Caddy HTTPS origin, no trailing slash)*
-
-Start and tail logs:
-```bash
-docker compose up -d --build
-docker compose logs -f
-```
-
-### Option B — Pull the prebuilt GHCR image (no build on VPS)
-After GitHub Actions finishes building (for a private package, run `docker login ghcr.io` first; for a public repo, no login needed):
-```bash
-docker run -d --name alexa-stereo-test --restart unless-stopped \
-  -p 127.0.0.1:3091:8080 \
-  -e SECRET_TOKEN="<generated-token>" \
-  -e PUBLIC_BASE_URL="https://stereo-test.yourdomain.com" \
-  ghcr.io/<your_user>/<your_repo>:latest
-docker logs -f alexa-stereo-test
-```
-
-### Option C — Coolify (from GitHub)
-Create a resource from your GitHub repo using **Docker Compose** (uses `docker-compose.yml` directly, exposes port `8080`, no `container_name`). Set `SECRET_TOKEN` and `PUBLIC_BASE_URL` in Coolify's environment variables, then assign your HTTPS domain pointing to the service.
-
-*(To test your own stereo file instead of the baked-in tones, mount it into `/app/audio/custom.mp3` and set `AUDIO_FILE=/app/audio/custom.mp3`.)*
+1. Switch your Coolify resource branch to **`v1-relay`** (or create a staging resource pointing to `v1-relay` while keeping `main` running).
+2. Confirm persistent storage mounts `/app/data` (already declared in `docker-compose.yml` as `alexa-relay-data:/app/data` — stores `alexa_auth.json`, `state.json`, and the 250 MB LRU cache).
+3. Generate **two fresh random tokens** (rotate the old v0 token):
+   ```bash
+   python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+   python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+   ```
+4. Set these environment variables in Coolify (see [`.env.example`](.env.example)):
+   - `PUBLIC_BASE_URL=https://alexa.truffleshark.com`
+   - `API_TOKEN=<token-1>` *(protects `/api/*`, WebSocket, and web UI)*
+   - `ALEXA_WEBHOOK_TOKEN=<token-2>` *(used in Alexa Console endpoint URL)*
+   - `ALEXA_SKILL_ID=amzn1.ask.skill.<your-skill-id>`
+   - `VERIFY_ALEXA_SIGNATURE=true`
+   - `AMAZON_DOMAIN=amazon.in`
+   - `ALEXA_LOCALE=en-IN`
+   - `SKILL_INVOCATION=stereo test`
+   - `CACHE_MAX_MB=250`
+5. Deploy! Container listens on `8080` (or loopback `127.0.0.1:3091:8080` under local `docker compose up -d --build`).
 
 ---
 
-## 3. Expose over HTTPS (port 443, trusted CA cert)
+## 2. Update the Alexa Developer Console Skill
 
-Alexa `AudioPlayer` requires HTTPS on port 443 with a publicly trusted CA certificate.
-
-- **`cloudflared` tunnel (existing VPS setup):** add an ingress entry **before** the catch-all `404`:
-  ```yaml
-  - hostname: stereo-test.yourdomain.com
-    service: http://127.0.0.1:3091
-  ```
-  *(No domain yet? Run `cloudflared tunnel --url http://127.0.0.1:3091` for a temporary `https://*.trycloudflare.com` URL and set `PUBLIC_BASE_URL` to match.)*
-- **Caddy (direct ports 80/443):** open TCP `80` and `443` in both Oracle Cloud VCN Security List and the VPS OS firewall (`iptables`/`ufw`), replace `YOUR_DOMAIN` in `Caddyfile`, and run `sudo caddy run --config Caddyfile` (already configured for `127.0.0.1:3091`).
-
-### Quick sanity check
-```bash
-curl -s https://stereo-test.yourdomain.com/health
-curl -sI -H "Range: bytes=0-99" "https://stereo-test.yourdomain.com/stream/<SECRET_TOKEN>/test.mp3"
-```
-Expect `{"ok": true, "audioFile": "test.mp3", "audioPresent": true}` from `/health`, and **`206`** (`Accept-Ranges: bytes`, `Content-Type: audio/mpeg`) from the stream `HEAD`.
+1. **Endpoint → HTTPS → Default Region:** update to your rotated token:
+   ```
+   https://alexa.truffleshark.com/alexa/<ALEXA_WEBHOOK_TOKEN>
+   ```
+   Save Endpoints.
+2. **Interaction Model → JSON Editor:** paste the updated [interaction_model.json](interaction_model.json) (keeps `"stereo test"`, adds `Next`, `Previous`, `Repeat`, `LoopOn/Off`, `ShuffleOn/Off`), then **Save** → **Build Model**.
+3. Copy your **Skill ID** (`amzn1.ask.skill....`) into Coolify's `ALEXA_SKILL_ID` env var.
 
 ---
 
-## 4. Create the Dev-Mode Alexa Skill
+## 3. Connect Your `amazon.in` Account (for phone/web Play/Pause/Skip/Volume)
 
-1. Open the [Alexa Developer Console](https://developer.amazon.com/alexa/console/ask) signed into the **exact same Amazon account** as your Echo speakers.
-2. Click **Create Skill**:
-   - Name: `Stereo Test`
-   - Primary locale: **match your Echo's configured language** (e.g. `English (IN)` or `English (US)`)
-   - Model: **Custom**
-   - Hosting: **Provision your own**
-   - Template: **Start from scratch**
-3. Left sidebar → **Build** → **Interfaces** → toggle **Audio Player** **ON** → **Save Interfaces**.
-4. **Interaction Model** → **JSON Editor** → paste `interaction_model.json` → **Save Model** → **Build Model**.
-5. **Endpoint** → select **HTTPS**:
-   - Default Region: `https://stereo-test.yourdomain.com/alexa/<SECRET_TOKEN>`
-   - SSL certificate option:
-     - **Single-domain CA cert (Caddy / Let's Encrypt):** *My development endpoint has a certificate from a trusted certificate authority*
-     - **Wildcard cert (`*.trycloudflare.com`):** *My development endpoint is a sub-domain of a domain that has a wildcard certificate from a certificate authority*
-   - Click **Save Endpoints**.
-6. Top bar → **Test** tab → switch dropdown from `Off` to **Development**. *(Live on all Echoes tied to this Amazon account—no certification needed.)*
+1. Open `https://alexa.truffleshark.com/` and sign in with `API_TOKEN`.
+2. Click **Settings → Amazon Alexa Bridge**.
+3. Paste any of:
+   - Exported `amazon.in` cookies from your browser (Cookie-Editor JSON array or dict — avoids headless VPS CAPTCHAs),
+   - Raw `Cookie:` header string, or
+   - `alexa_auth.json` generated locally with [`login_amazon.py`](login_amazon.py).
+4. Click **Connect Alexa** — your Echo Dot 4th Gen Stereo Pair and MRM groups populate in the speaker dropdown.
+
+*(If you ever skip this or the cookie expires, voice commands like `"Alexa, open stereo test"` and `"Alexa, next"` continue working.)*
 
 ---
 
-## 5. Run the 3 Tests on Your Echo Speakers
+## 4. API Contract (for BitChord Android `:app` v2)
 
-Watch `docker compose logs -f` as you speak each command:
+All `/api/*` endpoints require `Authorization: Bearer <API_TOKEN>` (WebSocket accepts `?token=<API_TOKEN>`):
 
-1. **Test 1 — Stereo Pair (direct):**
-   - Say: `"Alexa, open stereo test"`
-   - Check: Do you hear 10s from **Left**, 10s from **Right**, and 10s from **Both**? Or does it play only on the one speaker that answered?
-2. **Test 2 — Room Group "Preferred Speakers" workaround** *(run if Test 1 only played on 1 speaker)*:
-   - In the Alexa app: open your **Room Group** → **Speakers / Preferred Speakers** → pick your **Stereo Pair** → playback option **Always**.
-   - Say `"Alexa, open stereo test"` again and check both speakers.
-3. **Test 3 — Multi-Room Music (MRM) group:**
-   - Say: `"Alexa, ask stereo test to play on <your group name>"`
-   - Expected: Alexa either rejects it or plays only on the responding Echo.
+- `GET /health` — unauthenticated health + cache usage check
+- `GET /api/state` — full player state snapshot + queue + Alexa bridge status
+- `POST /api/tracks` — `multipart/form-data` (`file`, optional `title`, `artist`, `source`)
+- `DELETE /api/tracks/{id}` — remove track & cached file
+- `POST /api/queue/move` — `{from_index, to_index}`
+- `POST /api/control/play` — `{track_id?, offset_ms?}`
+- `POST /api/control/pause` · `/next` · `/previous`
+- `POST /api/control/seek` — `{offset_ms}`
+- `POST /api/control/volume` — `{volume}` (`0–100`)
+- `POST /api/control/mode` — `{repeat_mode?: "off"|"all"|"one", shuffle?: bool}`
+- `POST /api/control/device` — `{device_id}`
+- `GET /api/devices?refresh=true` — list Echo devices / Stereo Pairs / MRM groups
+- `POST /api/auth/alexa` (`{payload}`) · `DELETE /api/auth/alexa`
+- `WS /api/ws?token=<API_TOKEN>` — pushes `{type: "state", ...}` on every Echo event, upload/transcode update, and control action.
 
-### What to look for in container logs
-- Working stream: `[alexa] -> AudioPlayer.Play`, `[http] ... "GET /stream/.../test.mp3 ..." 200` (or `206`), `[alexa] type=AudioPlayer.PlaybackStarted`.
-- Broken stream: `[alexa] PLAYBACK FAILED: {...}` or `[alexa] SYSTEM EXCEPTION: {...}` — copy that error message if it happens.
+Echo devices hit:
+- `POST /alexa/{ALEXA_WEBHOOK_TOKEN}` — signature- and timestamp-verified Alexa webhook
+- `GET/HEAD /stream/{stream_token}/{filename}` — immutable per-track `206` byte-range endpoint
 
-### Cleanup when done
+---
+
+## 5. Run Unit Tests Locally
+
 ```bash
-docker compose down
+python -m unittest discover -s tests -v
 ```
-*(Or `docker rm -f alexa-stereo-test` if started via `docker run`.)*

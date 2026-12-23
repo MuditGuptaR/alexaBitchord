@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>alexaBitchord Relay</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.8" />
+        <path d="M8 9.5a5.5 5.5 0 0 1 8 0M9.8 12.2a3 3 0 0 1 4.4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        <circle cx="12" cy="15.4" r="1.2" fill="currentColor" />
+      </svg>
+      <span>alexaBitchord</span>
+    </div>
+
+    <div class="topbar-controls">
+      <span id="alexaBadge" class="pill pill-muted">Voice-only</span>
+      <span id="cacheBadge" class="pill pill-muted tabular">0 / 250 MB</span>
+      <label class="device-select-wrap" aria-label="Target Echo speaker">
+        <select id="deviceSelect">
+          <option value="">Default Echo</option>
+        </select>
+      </label>
+      <button id="settingsBtn" class="btn btn-ghost" type="button">Settings</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="deck" aria-label="Now playing">
+      <div class="art-frame" aria-hidden="true">
+        <div id="eqBars" class="eq-bars">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+      </div>
+
+      <div class="now-meta">
+        <h1 id="nowTitle">Nothing queued</h1>
+        <p id="nowArtist">Upload MP3, M4A, FLAC, Opus, or WAV to begin.</p>
+        <div class="meta-tags">
+          <span id="nowCodec" class="tag hidden"></span>
+          <span id="wsBadge" class="tag">Connecting…</span>
+        </div>
+      </div>
+
+      <div class="seek-block">
+        <input id="seekBar" class="slider" type="range" min="0" max="1000" value="0" aria-label="Playback position" />
+        <div class="time-row tabular">
+          <span id="timeCurrent">0:00</span>
+          <span id="timeTotal">0:00</span>
+        </div>
+      </div>
+
+      <div class="transport">
+        <button id="shuffleBtn" class="icon-btn" type="button" title="Toggle shuffle" aria-label="Toggle shuffle" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="prevBtn" class="icon-btn" type="button" title="Previous track" aria-label="Previous track">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M18 6l-9 6 9 6V6z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="playPauseBtn" class="play-btn" type="button" title="Play or pause" aria-label="Play or pause">
+          <svg id="playIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/></svg>
+          <svg id="pauseIcon" class="hidden" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>
+        </button>
+        <button id="nextBtn" class="icon-btn" type="button" title="Next track" aria-label="Next track">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M6 6l9 6-9 6V6z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="repeatBtn" class="icon-btn" type="button" title="Repeat mode: off" aria-label="Repeat mode: off">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span id="repeatDot" class="repeat-one hidden">1</span>
+        </button>
+      </div>
+
+      <div class="volume-row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <input id="volumeBar" class="slider" type="range" min="0" max="100" value="50" aria-label="Echo volume" />
+        <span id="volumeValue" class="tabular">50%</span>
+      </div>
+
+      <p id="statusLine" class="status-line" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="queue-panel" aria-label="Queue and upload">
+      <div id="dropZone" class="drop-zone" role="button" tabindex="0">
+        <input id="fileInput" type="file" multiple accept=".mp3,.m4a,.mp4,.aac,.flac,.ogg,.opus,.wav,.webm,.mka,audio/*" class="sr-only" />
+        <div class="drop-copy">
+          <strong>Drop audio files or click to upload</strong>
+          <span>MP3 / M4A pass through directly · FLAC / Opus / WAV auto-transcode to 256 kbps MP3 CBR</span>
+        </div>
+      </div>
+
+      <div class="queue-header">
+        <h2>Queue</h2>
+        <span id="queueCount" class="tabular muted">0 tracks</span>
+      </div>
+
+      <ul id="queueList" class="queue-list"></ul>
+    </section>
+  </main>
+
+  <dialog id="authDialog" class="modal">
+    <form id="authForm" method="dialog" class="modal-card">
+      <h2>Connect to Relay</h2>
+      <p class="muted">Enter your <code>API_TOKEN</code> from Coolify / <code>.env</code>. It is stored only in this browser.</p>
+      <label class="field">
+        <span>API Token</span>
+        <input id="apiTokenInput" type="password" autocomplete="current-password" required placeholder="Paste API_TOKEN" />
+      </label>
+      <p id="authError" class="error-text hidden"></p>
+      <div class="modal-actions">
+        <button class="btn btn-primary" type="submit">Sign in</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="settingsDialog" class="modal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2>Settings</h2>
+        <button id="closeSettingsBtn" class="btn btn-ghost" type="button">Close</button>
+      </div>
+
+      <section class="settings-section">
+        <h3>Amazon Alexa Bridge (<code>Alexa.TextCommand</code>)</h3>
+        <p id="alexaDetail" class="muted">Not connected — phone controls will update the queue, and Echo voice commands will still play.</p>
+        <label class="field">
+          <span>Paste <code>amazon.in</code> Cookie JSON, Cookie-Editor export, Cookie header, or <code>alexa_auth.json</code></span>
+          <textarea id="alexaCookieInput" rows="5" placeholder='{"session-id": "...", "ubid-acbin": "...", "at-acbin": "..."}'></textarea>
+        </label>
+        <div class="btn-row">
+          <button id="saveAlexaBtn" class="btn btn-primary" type="button">Connect Alexa</button>
+          <button id="refreshDevicesBtn" class="btn btn-ghost" type="button">Refresh Speakers</button>
+          <button id="clearAlexaBtn" class="btn btn-danger" type="button">Disconnect</button>
+        </div>
+        <p id="alexaActionMsg" class="muted small"></p>
+      </section>
+
+      <section class="settings-section">
+        <h3>Relay Access</h3>
+        <p class="muted small">If you lose connection or rotate <code>API_TOKEN</code>, clear the saved browser token below.</p>
+        <button id="signOutBtn" class="btn btn-ghost" type="button">Forget API Token</button>
+      </section>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

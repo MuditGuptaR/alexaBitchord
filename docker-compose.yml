@@ -1,5 +1,5 @@
 services:
-  alexa-stereo-test:
+  alexa-bitchord-relay:
     build:
       context: .
       dockerfile: Dockerfile
@@ -12,12 +12,30 @@ services:
     environment:
       BIND_HOST: 0.0.0.0
       PORT: 8080
-      SECRET_TOKEN: ${SECRET_TOKEN:-}
+      DATA_DIR: /app/data
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
-      AUDIO_FILE: ${AUDIO_FILE:-/app/audio/test.mp3}
+      API_TOKEN: ${API_TOKEN:-}
+      ALEXA_WEBHOOK_TOKEN: ${ALEXA_WEBHOOK_TOKEN:-}
+      ALEXA_SKILL_ID: ${ALEXA_SKILL_ID:-}
+      VERIFY_ALEXA_SIGNATURE: ${VERIFY_ALEXA_SIGNATURE:-true}
+      AMAZON_DOMAIN: ${AMAZON_DOMAIN:-amazon.in}
+      ALEXA_LOCALE: ${ALEXA_LOCALE:-en-IN}
+      SKILL_INVOCATION: ${SKILL_INVOCATION:-stereo test}
+      DEFAULT_DEVICE_NAME: ${DEFAULT_DEVICE_NAME:-}
+      CACHE_MAX_MB: ${CACHE_MAX_MB:-250}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      TRANSCODE_BITRATE: ${TRANSCODE_BITRATE:-256k}
+      TRANSCODE_SAMPLE_RATE: ${TRANSCODE_SAMPLE_RATE:-44100}
+      PAUSE_TEXT_COMMAND: ${PAUSE_TEXT_COMMAND:-pause}
+    volumes:
+      # Persists alexa_auth.json, state.json, and the 250 MB rolling LRU audio cache
+      - alexa-relay-data:/app/data
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
       interval: 30s
       timeout: 5s
-      start_period: 5s
+      start_period: 10s
       retries: 3
+
+volumes:
+  alexa-relay-data:

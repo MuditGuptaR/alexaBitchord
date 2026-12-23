@@ -1,0 +1,266 @@
+"""Unit tests for alexaBitchord v1 relay core modules (stdlib-only)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.alexa_bridge import parse_imported_auth
+from app.alexa_skill import handle_alexa_payload
+from app.media_store import MediaStore, Track, parse_byte_range
+from app.state import PlayerState
+from app.verifier import AlexaRequestVerifier, AlexaVerificationError
+
+
+def _make_ready_track(store: MediaStore, track_id: str, size: int, last_used: float) -> Track:
+    fname = f"{track_id}.mp3"
+    path = store.cache_dir / fname
+    path.write_bytes(b"\x00" * size)
+    return Track(
+        id=track_id,
+        title=f"Track {track_id}",
+        artist="Artist",
+        filename=fname,
+        stored_file=fname,
+        stream_token=f"st-{track_id}",
+        mime_type="audio/mpeg",
+        size_bytes=size,
+        duration_ms=180_000,
+        status="ready",
+        codec="mp3",
+        last_used_at=last_used,
+    )
+
+
+class TestRangeAndAuthParsing(unittest.TestCase):
+    def test_parse_byte_range(self) -> None:
+        self.assertEqual(parse_byte_range("bytes=0-99", 1000), (0, 99))
+        self.assertEqual(parse_byte_range("bytes=900-", 1000), (900, 999))
+        self.assertEqual(parse_byte_range("bytes=-100", 1000), (900, 999))
+        self.assertEqual(parse_byte_range("bytes=0-5000", 1000), (0, 999))
+        self.assertIsNone(parse_byte_range("bytes=1000-", 1000))
+        self.assertIsNone(parse_byte_range("bytes=50-10", 1000))
+        self.assertIsNone(parse_byte_range("bytes=-", 1000))
+
+    def test_parse_imported_auth_formats(self) -> None:
+        self.assertEqual(
+            parse_imported_auth('{"session-id": "s1", "ubid-acbin": "u1"}'),
+            {"cookies": {"session-id": "s1", "ubid-acbin": "u1"}},
+        )
+        self.assertEqual(
+            parse_imported_auth('[{"name": "at-acbin", "value": "tok"}]'),
+            {"cookies": {"at-acbin": "tok"}},
+        )
+        self.assertEqual(
+            parse_imported_auth("session-id=abc; csrf=xyz"),
+            {"cookies": {"session-id": "abc", "csrf": "xyz"}},
+        )
+        rt = parse_imported_auth('{"domain": "amazon.in", "refresh_token": "r1"}')
+        self.assertEqual(rt["refresh_token"], "r1")
+        with self.assertRaises(ValueError):
+            parse_imported_auth("   ")
+
+
+class TestVerifier(unittest.TestCase):
+    def test_skill_id_pinning(self) -> None:
+        v = AlexaRequestVerifier(verify_signature=False, expected_skill_id="amzn1.ask.skill.expected")
+        good = json.dumps(
+            {
+                "version": "1.0",
+                "context": {"System": {"application": {"applicationId": "amzn1.ask.skill.expected"}}},
+                "request": {"type": "LaunchRequest"},
+            }
+        ).encode("utf-8")
+        bad = json.dumps(
+            {
+                "version": "1.0",
+                "context": {"System": {"application": {"applicationId": "amzn1.ask.skill.other"}}},
+                "request": {"type": "LaunchRequest"},
+            }
+        ).encode("utf-8")
+        self.assertEqual(v.verify_and_parse({}, good)["request"]["type"], "LaunchRequest")
+        with self.assertRaises(AlexaVerificationError):
+            v.verify_and_parse({}, bad)
+        with self.assertRaises(AlexaVerificationError):
+            v.verify_and_parse({}, b"not-json")
+
+
+class TestStateAndAlexaRouting(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.store = MediaStore(
+            cache_dir=root / "cache",
+            tmp_dir=root / "tmp",
+            cache_max_bytes=250,
+        )
+        self.state = PlayerState(
+            state_file=root / "state.json",
+            media_store=self.store,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_lru_eviction_protects_current_and_next(self) -> None:
+        now = time.time()
+        t1 = _make_ready_track(self.store, "t1", 100, now - 40)  # current (protected)
+        t2 = _make_ready_track(self.store, "t2", 100, now - 30)  # next (protected)
+        t3 = _make_ready_track(self.store, "t3", 100, now - 20)  # oldest unprotected -> evict
+        t4 = _make_ready_track(self.store, "t4", 100, now - 10)  # newer unprotected
+        for t in (t1, t2, t3, t4):
+            self.state.add_track(t)
+        self.state.current_index = 0
+        evicted = self.state.enforce_cache_limit()
+        self.assertIn("t3", evicted)
+        self.assertIn("t1", self.state.tracks)
+        self.assertIn("t2", self.state.tracks)
+        self.assertTrue(self.store.cache_usage_bytes() <= 300)
+
+    def test_queue_move_preserves_current_track(self) -> None:
+        for tid in ("a", "b", "c"):
+            self.state.add_track(_make_ready_track(self.store, tid, 10, time.time()))
+        self.state.current_index = 1  # "b"
+        self.assertTrue(self.state.move_queue_item(0, 2))
+        self.assertEqual(self.state.queue, ["b", "c", "a"])
+        self.assertEqual(self.state.current_track().id, "b")
+
+    def test_alexa_launch_enqueue_pause_next_and_stale_stop(self) -> None:
+        t1 = _make_ready_track(self.store, "t1", 64, time.time())
+        t2 = _make_ready_track(self.store, "t2", 64, time.time())
+        self.state.add_track(t1)
+        self.state.add_track(t2)
+
+        # Silent LaunchRequest -> REPLACE_ALL
+        resp, bcast = handle_alexa_payload(
+            {"request": {"type": "LaunchRequest"}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertTrue(bcast)
+        self.assertNotIn("outputSpeech", resp["response"])
+        d1 = resp["response"]["directives"][0]
+        self.assertEqual(d1["playBehavior"], "REPLACE_ALL")
+        tok1 = d1["audioItem"]["stream"]["token"]
+        self.assertIn("/stream/st-t1/t1.mp3", d1["audioItem"]["stream"]["url"])
+
+        # PlaybackStarted sets active track
+        handle_alexa_payload(
+            {"request": {"type": "AudioPlayer.PlaybackStarted", "token": tok1, "offsetInMilliseconds": 500}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertTrue(self.state.is_playing)
+        self.assertEqual(self.state.current_track().id, "t1")
+
+        # PlaybackNearlyFinished -> ENQUEUE t2
+        resp, _ = handle_alexa_payload(
+            {"request": {"type": "AudioPlayer.PlaybackNearlyFinished", "token": tok1}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        d2 = resp["response"]["directives"][0]
+        self.assertEqual(d2["playBehavior"], "ENQUEUE")
+        self.assertEqual(d2["audioItem"]["stream"]["expectedPreviousToken"], tok1)
+        tok2 = d2["audioItem"]["stream"]["token"]
+        self.assertIn("/stream/st-t2/t2.mp3", d2["audioItem"]["stream"]["url"])
+
+        # Switch to t2, then stale PlaybackStopped from t1 must be ignored
+        handle_alexa_payload(
+            {"request": {"type": "AudioPlayer.PlaybackStarted", "token": tok2, "offsetInMilliseconds": 0}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        resp, changed = handle_alexa_payload(
+            {"request": {"type": "AudioPlayer.PlaybackStopped", "token": tok1, "offsetInMilliseconds": 99999}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertFalse(changed)
+        self.assertTrue(self.state.is_playing)
+        self.assertEqual(self.state.current_track().id, "t2")
+
+        # PauseIntent records exact Echo context offset
+        resp, changed = handle_alexa_payload(
+            {
+                "request": {"type": "IntentRequest", "intent": {"name": "AMAZON.PauseIntent"}},
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 42100}},
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertTrue(changed)
+        self.assertEqual(resp["response"]["directives"][0]["type"], "AudioPlayer.Stop")
+        self.assertFalse(self.state.is_playing)
+        self.assertEqual(self.state.offset_ms, 42100)
+
+        # ResumeIntent picks up at 42100
+        resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.ResumeIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 42100)
+
+        # Shuffle & Loop intents update state
+        handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.ShuffleOnIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.LoopOnIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertTrue(self.state.shuffle)
+        self.assertEqual(self.state.repeat_mode, "all")
+
+    def test_previous_intent_restarts_if_past_5s(self) -> None:
+        t1 = _make_ready_track(self.store, "t1", 64, time.time())
+        t2 = _make_ready_track(self.store, "t2", 64, time.time())
+        self.state.add_track(t1)
+        self.state.add_track(t2)
+        self.state.current_index = 1
+        self.state.offset_ms = 8000
+        self.state.is_playing = False
+        resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.PreviousIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(self.state.current_track().id, "t2")
+        self.assertEqual(resp["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 0)
+
+        # Now at 0ms -> goes to t1
+        self.state.offset_ms = 0
+        self.state.is_playing = False
+        handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.PreviousIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(self.state.current_track().id, "t1")
+
+
+if __name__ == "__main__":
+    unittest.main()

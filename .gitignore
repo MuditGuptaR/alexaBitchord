@@ -4,4 +4,7 @@
 __pycache__/
 *.pyc
 *.pyo
+*.pickle
+alexa_auth.json
+data/
 test.mp3
