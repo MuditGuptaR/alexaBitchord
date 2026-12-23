@@ -1,4 +1,4 @@
-"""Alexa unofficial Behaviors bridge via alexapy (TextCommand, Volume, Devices)."""
+"""Alexa unofficial Behaviors bridge (direct cookies or alexapy OAuth)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ import os
 import time
 from pathlib import Path
 from typing import Any
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def parse_imported_auth(raw_text: str) -> dict[str, Any]:
@@ -22,10 +28,14 @@ def parse_imported_auth(raw_text: str) -> dict[str, Any]:
             raise ValueError("Expected JSON array of cookies")
         cookies: dict[str, str] = {}
         for item in arr:
-            if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
-                cookies[str(item["name"])] = str(item["value"])
+            if not isinstance(item, dict) or not item.get("name") or item.get("value") is None:
+                continue
+            dom = str(item.get("domain") or "").lower()
+            if dom and "amazon." not in dom:
+                continue
+            cookies[str(item["name"])] = str(item["value"])
         if not cookies:
-            raise ValueError("No cookies found in array")
+            raise ValueError("No Amazon cookies found in array")
         return {"cookies": cookies}
 
     if text.startswith("{"):
@@ -36,13 +46,11 @@ def parse_imported_auth(raw_text: str) -> dict[str, Any]:
             return obj
         if "refresh_token" in obj:
             return obj
-        # Treat plain key/value object as cookies dict
         cookies = {str(k): str(v) for k, v in obj.items() if v is not None}
         if not cookies:
             raise ValueError("Empty cookie object")
         return {"cookies": cookies}
 
-    # Raw Cookie header string: "a=b; c=d"
     cookies = {}
     for part in text.split(";"):
         if "=" not in part:
@@ -54,6 +62,25 @@ def parse_imported_auth(raw_text: str) -> dict[str, Any]:
     if not cookies:
         raise ValueError("Could not parse Cookie header string")
     return {"cookies": cookies}
+
+
+def diagnose_cookie_keys(cookies: dict[str, str], domain: str) -> str:
+    """Summarize present/missing auth cookie names without ever exposing values."""
+    keys = sorted(cookies.keys())
+    hints: list[str] = []
+    if domain == "amazon.in":
+        if "at-main" in cookies and "at-acbin" not in cookies:
+            hints.append("Found 'at-main' (amazon.com cookie) while AMAZON_DOMAIN=amazon.in")
+        if not any(k in cookies for k in ("at-acbin", "sess-at-acbin", "x-acbin")):
+            hints.append("Missing auth cookie (at-acbin / sess-at-acbin / x-acbin)")
+    else:
+        if "at-acbin" in cookies and "at-main" not in cookies:
+            hints.append(f"Found 'at-acbin' (amazon.in cookie) while AMAZON_DOMAIN={domain}")
+    if "csrf" not in cookies:
+        hints.append("No 'csrf' cookie in export (bridge will try fetching one)")
+    key_preview = ", ".join(keys[:14]) + ("..." if len(keys) > 14 else "")
+    suffix = f" | Hints: {'; '.join(hints)}" if hints else ""
+    return f"keys=[{key_preview}]{suffix}"
 
 
 class AlexaBridge:
@@ -73,6 +100,9 @@ class AlexaBridge:
         self.pause_text_command = pause_text_command
 
         self._login: Any = None
+        self._direct_session: Any = None
+        self._direct_domain: str = amazon_domain
+        self._csrf: str = ""
         self._auth_data: dict[str, Any] = {}
         self._devices: list[dict[str, Any]] = []
         self._devices_by_id: dict[str, dict[str, Any]] = {}
@@ -128,12 +158,19 @@ class AlexaBridge:
             self._last_error = f"Alexa restore failed: {exc}"
 
     async def close(self) -> None:
+        if self._direct_session is not None:
+            try:
+                await self._direct_session.close()
+            except Exception:
+                pass
+            self._direct_session = None
         if self._login is not None:
             try:
                 await self._login.close()
             except Exception:
                 pass
             self._login = None
+        self._csrf = ""
 
     async def import_auth(self, raw_text: str) -> dict[str, Any]:
         parsed = parse_imported_auth(raw_text)
@@ -157,12 +194,50 @@ class AlexaBridge:
                 pass
         return self.status()
 
+    def _base_headers(self, domain: str, csrf: str = "") -> dict[str, str]:
+        headers = {
+            "User-Agent": BROWSER_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": f"{self.locale},en;q=0.9",
+            "Origin": f"https://alexa.{domain}",
+            "Referer": f"https://alexa.{domain}/",
+        }
+        if csrf:
+            headers["csrf"] = csrf
+        return headers
+
+    def _active_session(self) -> tuple[Any, dict[str, str], str]:
+        if self._direct_session is not None:
+            csrf = self._csrf or self._extract_csrf(self._direct_session)
+            return self._direct_session, self._base_headers(self._direct_domain, csrf), self._direct_domain
+        if self._login is not None:
+            session = getattr(self._login, "session", None) or getattr(self._login, "_session", None)
+            if session is not None:
+                headers = dict(
+                    getattr(self._login, "headers", None)
+                    or getattr(self._login, "_headers", None)
+                    or {}
+                )
+                csrf = self._extract_csrf(session)
+                if csrf:
+                    headers["csrf"] = csrf
+                return session, headers, self._direct_domain
+        raise RuntimeError("Alexa HTTP session unavailable")
+
+    @staticmethod
+    def _extract_csrf(session: Any) -> str:
+        try:
+            for c in session.cookie_jar:
+                if c.key == "csrf" and c.value:
+                    return str(c.value)
+        except Exception:
+            pass
+        return ""
+
     async def _connect_locked(self, data: dict[str, Any]) -> None:
         await self.close()
-        from alexapy import AlexaAPI, AlexaLogin
-
         domain = str(data.get("domain") or self.amazon_domain).lstrip(".").lower()
-        email = str(data.get("email") or "")
+        self._direct_domain = domain
         oauth = data.get("oauth") if isinstance(data.get("oauth"), dict) else None
         if oauth is None and data.get("refresh_token"):
             oauth = {
@@ -173,54 +248,179 @@ class AlexaBridge:
                 "expires_in": data.get("expires_in"),
             }
 
+        cookies = data.get("cookies") if isinstance(data.get("cookies"), dict) else None
+        if oauth and oauth.get("refresh_token"):
+            await self._connect_oauth_locked(data, domain, oauth, cookies)
+            return
+
+        if not cookies:
+            self._connected = False
+            self._last_error = "No cookies or refresh_token found in imported payload."
+            raise RuntimeError(self._last_error)
+
+        await self._connect_cookies_locked(domain, cookies)
+
+    async def _connect_cookies_locked(self, domain: str, cookies: dict[str, str]) -> None:
+        import aiohttp
+        from http.cookies import SimpleCookie
+        from yarl import URL
+
+        jar = aiohttp.CookieJar(unsafe=False)
+        sc = SimpleCookie()
+        for k, v in cookies.items():
+            try:
+                sc[k] = v
+                sc[k]["domain"] = f".{domain}"
+                sc[k]["path"] = "/"
+            except Exception:
+                continue
+        jar.update_cookies(sc, response_url=URL(f"https://alexa.{domain}"))
+
+        session = aiohttp.ClientSession(
+            cookie_jar=jar,
+            timeout=aiohttp.ClientTimeout(total=12),
+        )
+        try:
+            csrf = cookies.get("csrf", "")
+            if not csrf:
+                for probe_path in ("/api/language", "/templates/oobe/d-device-pick.handlebars"):
+                    try:
+                        async with session.get(
+                            f"https://alexa.{domain}{probe_path}",
+                            headers=self._base_headers(domain),
+                            allow_redirects=True,
+                        ) as resp:
+                            await resp.read()
+                    except Exception:
+                        pass
+                    csrf = self._extract_csrf(session)
+                    if csrf:
+                        break
+
+            last_diag = ""
+            devices_payload: Any = None
+            for endpoint in ("/api/devices-v2/device?cached=false", "/api/bootstrap?version=0"):
+                url = f"https://alexa.{domain}{endpoint}"
+                async with session.get(
+                    url,
+                    headers=self._base_headers(domain, csrf),
+                    allow_redirects=False,
+                ) as resp:
+                    ctype = resp.headers.get("Content-Type", "")
+                    body_text = await resp.text()
+                    if resp.status == 200 and "json" in ctype.lower():
+                        parsed = json.loads(body_text)
+                        if isinstance(parsed, dict) and (
+                            "devices" in parsed or "authentication" in parsed
+                        ):
+                            devices_payload = parsed
+                            break
+                        last_diag = f"{endpoint} returned 200 JSON without devices"
+                    else:
+                        loc = resp.headers.get("Location", "")
+                        extra = f" redirect={loc[:80]}" if loc else ""
+                        last_diag = f"{endpoint} -> HTTP {resp.status} ({ctype or 'no content-type'}){extra}"
+
+            self._last_checked = time.time()
+            if devices_payload is None:
+                diag = diagnose_cookie_keys(cookies, domain)
+                await session.close()
+                self._connected = False
+                self._last_error = (
+                    f"Amazon rejected cookies ({last_diag}; {diag}). "
+                    "Try running `python login_amazon.py` locally to generate an OAuth refresh_token."
+                )
+                raise RuntimeError(self._last_error)
+
+            self._direct_session = session
+            self._csrf = csrf or self._extract_csrf(session)
+            self._connected = True
+            self._last_error = ""
+
+            if "devices" in devices_payload:
+                self._ingest_devices(devices_payload.get("devices") or [])
+            else:
+                auth_info = devices_payload.get("authentication") or {}
+                if auth_info.get("customerId"):
+                    self._customer_id = str(auth_info["customerId"])
+                await self._fetch_devices_direct_locked()
+        except Exception:
+            if self._direct_session is not session:
+                await session.close()
+            raise
+
+    async def _connect_oauth_locked(
+        self,
+        data: dict[str, Any],
+        domain: str,
+        oauth: dict[str, Any],
+        cookies: dict[str, str] | None,
+    ) -> None:
+        from alexapy import AlexaAPI, AlexaLogin
+
         auth_dir = self.auth_file.parent
         login = AlexaLogin(
             url=domain,
-            email=email,
+            email=str(data.get("email") or ""),
             password="",
             outputpath=lambda rel: str(auth_dir / rel),
             oauth=oauth,
-            oauth_login=bool(oauth),
+            oauth_login=True,
         )
-        cookies = data.get("cookies") if isinstance(data.get("cookies"), dict) else None
-        if oauth and oauth.get("refresh_token"):
-            try:
-                await login.refresh_access_token()
-            except Exception:
-                pass
+        try:
+            await login.refresh_access_token()
+        except Exception:
+            pass
         await login.login(cookies=cookies)
         ok = await login.test_loggedin()
         self._last_checked = time.time()
         if not ok:
             await login.close()
             self._connected = False
-            self._last_error = "Amazon session invalid or expired. Please re-import cookies/token."
+            self._last_error = "OAuth refresh_token rejected or expired. Re-run `python login_amazon.py`."
             raise RuntimeError(self._last_error)
 
         self._login = login
         self._connected = True
         self._last_error = ""
         self._customer_id = getattr(login, "customer_id", "") or ""
-        await self._refresh_devices_locked(AlexaAPI)
+        raw_devices = await AlexaAPI.get_devices(login)
+        if isinstance(raw_devices, dict):
+            self._ingest_devices(raw_devices.get("devices") or [])
+        elif isinstance(raw_devices, list):
+            self._ingest_devices(raw_devices)
+
+    async def _fetch_devices_direct_locked(self) -> None:
+        session, headers, domain = self._active_session()
+        async with session.get(
+            f"https://alexa.{domain}/api/devices-v2/device?cached=false",
+            headers=headers,
+            allow_redirects=False,
+        ) as resp:
+            if resp.status in (401, 403):
+                self._connected = False
+                self._last_error = f"Alexa devices API returned HTTP {resp.status}; session expired."
+                raise RuntimeError(self._last_error)
+            data = await resp.json()
+            self._ingest_devices((data or {}).get("devices") or [])
 
     async def refresh_devices(self) -> list[dict[str, Any]]:
         async with self._lock:
-            if not self._connected or self._login is None:
+            if not self._connected:
                 return []
-            from alexapy import AlexaAPI
+            if self._direct_session is not None:
+                await self._fetch_devices_direct_locked()
+            elif self._login is not None:
+                from alexapy import AlexaAPI
 
-            await self._refresh_devices_locked(AlexaAPI)
+                raw_devices = await AlexaAPI.get_devices(self._login)
+                if isinstance(raw_devices, dict):
+                    self._ingest_devices(raw_devices.get("devices") or [])
+                elif isinstance(raw_devices, list):
+                    self._ingest_devices(raw_devices)
             return list(self._devices)
 
-    async def _refresh_devices_locked(self, alexa_api_cls: Any) -> None:
-        raw_devices = await alexa_api_cls.get_devices(self._login)
-        if isinstance(raw_devices, dict):
-            device_list = raw_devices.get("devices") or []
-        elif isinstance(raw_devices, list):
-            device_list = raw_devices
-        else:
-            device_list = []
-
+    def _ingest_devices(self, device_list: list[Any]) -> None:
         parsed: list[dict[str, Any]] = []
         by_id: dict[str, dict[str, Any]] = {}
         for d in device_list:
@@ -231,33 +431,32 @@ class AlexaBridge:
                 continue
             family = str(d.get("deviceFamily") or "").upper()
             caps = set(d.get("capabilities") or [])
-            # Keep Echo speakers, stereo pairs, and WHA/MRM groups
             if family not in ("ECHO", "ROOK", "KNIGHT", "WHA", "TABLET", "FIRE_TV") and "AUDIO_PLAYER" not in caps:
                 continue
             owner_id = str(d.get("deviceOwnerCustomerId") or "")
             if owner_id and not self._customer_id:
                 self._customer_id = owner_id
             cluster_members = list(d.get("clusterMembers") or [])
-            entry = {
-                "id": serial,
-                "name": str(d.get("accountName") or serial),
-                "family": family or "ECHO",
-                "is_group": family == "WHA" or bool(cluster_members),
-                "online": bool(d.get("online", True)),
-                "device_type": str(d.get("deviceType") or ""),
-                "customer_id": owner_id or self._customer_id,
-                "cluster_members": cluster_members,
-            }
-            parsed.append(entry)
+            parsed.append(
+                {
+                    "id": serial,
+                    "name": str(d.get("accountName") or serial),
+                    "family": family or "ECHO",
+                    "is_group": family == "WHA" or bool(cluster_members),
+                    "online": bool(d.get("online", True)),
+                    "device_type": str(d.get("deviceType") or ""),
+                    "customer_id": owner_id or self._customer_id,
+                    "cluster_members": cluster_members,
+                }
+            )
             by_id[serial] = d
 
-        # Sort groups/stereo pairs first, then alphabetically
         parsed.sort(key=lambda x: (not x["is_group"], not x["online"], x["name"].lower()))
         self._devices = parsed
         self._devices_by_id = by_id
 
     async def _post_sequence(self, device: dict[str, Any], op_type: str, op_payload: dict[str, Any]) -> None:
-        if not self._connected or self._login is None:
+        if not self._connected:
             raise RuntimeError("Alexa bridge not connected")
 
         sequence = {
@@ -278,20 +477,10 @@ class AlexaBridge:
             "sequenceJson": json.dumps(sequence),
             "status": "ENABLED",
         }
-        session = getattr(self._login, "session", None) or getattr(self._login, "_session", None)
-        if session is None:
-            raise RuntimeError("Alexa HTTP session unavailable")
-        headers = dict(getattr(self._login, "headers", None) or getattr(self._login, "_headers", None) or {})
-        csrf = ""
-        for c in session.cookie_jar:
-            if c.key == "csrf":
-                csrf = c.value
-                break
-        if csrf:
-            headers["csrf"] = csrf
+        session, headers, domain = self._active_session()
         headers["Content-Type"] = "application/json; charset=UTF-8"
 
-        url = f"https://alexa.{self.amazon_domain}/api/behaviors/preview"
+        url = f"https://alexa.{domain}/api/behaviors/preview"
         async with session.post(url, json=body, headers=headers) as resp:
             if resp.status in (401, 403):
                 self._connected = False
@@ -310,7 +499,7 @@ class AlexaBridge:
 
     async def send_text_command(self, device_id: str, text: str) -> bool:
         async with self._lock:
-            if not self._connected or self._login is None:
+            if not self._connected:
                 self._last_error = "Alexa bridge not connected; use voice command."
                 return False
             try:
@@ -338,7 +527,7 @@ class AlexaBridge:
     async def set_volume(self, device_id: str, volume_0_100: int) -> bool:
         vol = max(0, min(100, int(volume_0_100)))
         async with self._lock:
-            if not self._connected or self._login is None:
+            if not self._connected:
                 self._last_error = "Alexa bridge not connected"
                 return False
             try:

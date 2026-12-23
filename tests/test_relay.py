@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.alexa_bridge import parse_imported_auth
+from app.alexa_bridge import diagnose_cookie_keys, parse_imported_auth
 from app.alexa_skill import handle_alexa_payload
 from app.media_store import MediaStore, Track, parse_byte_range
 from app.state import PlayerState
@@ -67,6 +67,17 @@ class TestRangeAndAuthParsing(unittest.TestCase):
         self.assertEqual(rt["refresh_token"], "r1")
         with self.assertRaises(ValueError):
             parse_imported_auth("   ")
+
+    def test_cookie_filtering_and_diagnostics(self) -> None:
+        parsed = parse_imported_auth(
+            '[{"name": "session-id", "value": "s1", "domain": ".amazon.in"}, '
+            '{"name": "unrelated", "value": "u1", "domain": ".google.com"}]'
+        )
+        self.assertEqual(parsed, {"cookies": {"session-id": "s1"}})
+        diag = diagnose_cookie_keys({"at-main": "secret", "session-id": "s"}, "amazon.in")
+        self.assertIn("at-main", diag)
+        self.assertNotIn("secret", diag)
+        self.assertIn("amazon.com cookie", diag)
 
 
 class TestVerifier(unittest.TestCase):
