@@ -321,12 +321,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def trigger_and_sync_play(track_id: str, offset_ms: int) -> tuple[Any, bool]:
         track = state.prepare_play_track(track_id, offset_ms=offset_ms)
+        # Optimistic UI update so controls feel instant while Alexa fetches/buffers (~1-3s)
+        await broadcast_all()
         triggered = await bridge.trigger_play(state.target_device_id)
         if not triggered:
             state.is_playing = False
             state.started_at = None
             state.save()
-        await broadcast_all()
+            await broadcast_all()
         return track, triggered
 
     @app.post("/api/control/play", dependencies=[Depends(require_api_token)])
@@ -363,8 +365,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/control/pause", dependencies=[Depends(require_api_token)])
     async def api_control_pause() -> dict[str, Any]:
         state.mark_playback_stopped()
-        triggered = await bridge.trigger_pause(state.target_device_id)
         await broadcast_all()
+        triggered = await bridge.trigger_pause(state.target_device_id)
+        if not triggered:
+            await broadcast_all()
         return {
             "ok": True,
             "triggered_alexa": triggered,

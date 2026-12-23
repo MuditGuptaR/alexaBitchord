@@ -71,7 +71,7 @@ def load_settings() -> Settings:
         verify_alexa_signature=_env_bool("VERIFY_ALEXA_SIGNATURE", True),
         amazon_domain=os.environ.get("AMAZON_DOMAIN", "amazon.in").strip().lstrip(".").lower() or "amazon.in",
         alexa_locale=os.environ.get("ALEXA_LOCALE", "en-IN").strip() or "en-IN",
-        skill_invocation=os.environ.get("SKILL_INVOCATION", "stereo test").strip() or "stereo test",
+        skill_invocation=os.environ.get("SKILL_INVOCATION", "truffle shark").strip() or "truffle shark",
         default_device_name=os.environ.get("DEFAULT_DEVICE_NAME", "").strip(),
         transcode_bitrate=os.environ.get("TRANSCODE_BITRATE", "256k").strip() or "256k",
         transcode_sample_rate=_env_int("TRANSCODE_SAMPLE_RATE", 44100),

@@ -13,7 +13,7 @@
   - Voice controls (`AudioPlayer.PlaybackStarted/Stopped/NearlyFinished/Failed` + `Next`/`Previous`/`Pause`/`Resume`/`Shuffle`/`Loop`/`Repeat`) update the web UI live over WebSocket.
   - Auto-next uses `AudioPlayer.PlaybackNearlyFinished` → `ENQUEUE`.
   - Phone/web Play, Skip, Seek, Pause, and Volume trigger Amazon's `Alexa.TextCommand` / `Alexa.DeviceControls.Volume` via `alexapy` (`amazon.in` / `en-IN`), with graceful voice fallback if the session cookie expires.
-- **Hardened webhook:** official Alexa request-signature and timestamp verification (`ask-sdk-webservice-support`), optional `ALEXA_SKILL_ID` pinning, separate `API_TOKEN` vs `ALEXA_WEBHOOK_TOKEN` vs per-track random stream tokens.
+- **Hardened webhook:** official Alexa request-signature, certificate-chain (`echo-api.amazon.com`), and timestamp verification (`cryptography>=42.0.0` + `certifi`, OpenSSL 3.x safe), optional `ALEXA_SKILL_ID` pinning, separate `API_TOKEN` vs `ALEXA_WEBHOOK_TOKEN` vs per-track random stream tokens.
 
 ---
 
@@ -34,7 +34,7 @@
    - `VERIFY_ALEXA_SIGNATURE=true`
    - `AMAZON_DOMAIN=amazon.in`
    - `ALEXA_LOCALE=en-IN`
-   - `SKILL_INVOCATION=stereo test`
+   - `SKILL_INVOCATION=truffle shark`
    - `CACHE_MAX_MB=250`
 5. Deploy! Container listens on `8080` (or loopback `127.0.0.1:3091:8080` under local `docker compose up -d --build`).
 
@@ -47,7 +47,7 @@
    https://alexa.truffleshark.com/alexa/<ALEXA_WEBHOOK_TOKEN>
    ```
    Save Endpoints.
-2. **Interaction Model → JSON Editor:** paste the updated [interaction_model.json](interaction_model.json) (keeps `"stereo test"`, adds `Next`, `Previous`, `Repeat`, `LoopOn/Off`, `ShuffleOn/Off`), then **Save** → **Build Model**.
+2. **Interaction Model → JSON Editor:** paste the updated [interaction_model.json](interaction_model.json) (`"truffle shark"` invocation + playback intents: `Play`, `Next`, `Previous`, `Repeat`, `LoopOn/Off`, `ShuffleOn/Off`), then **Save** → **Build Model**.
 3. Copy your **Skill ID** (`amzn1.ask.skill....`) into Coolify's `ALEXA_SKILL_ID` env var.
 
 ---
@@ -62,7 +62,7 @@
    - `alexa_auth.json` generated locally with [`login_amazon.py`](login_amazon.py).
 4. Click **Connect Alexa** — your Echo Dot 4th Gen Stereo Pair and MRM groups populate in the speaker dropdown.
 
-*(If you ever skip this or the cookie expires, voice commands like `"Alexa, open stereo test"` and `"Alexa, next"` continue working.)*
+*(If you ever skip this or the cookie expires, voice commands like `"Alexa, open truffle shark"` and `"Alexa, next"` continue working.)*
 
 ---
 

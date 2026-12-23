@@ -15,7 +15,7 @@ Play audio from **BitChord** ([`kushagrasinghx/BitChord`](https://github.com/kus
   - `static/` — zero-dependency dark Spotify-Connect-style web test player + Amazon cookie/token Settings `<dialog>`.
   - `login_amazon.py` — optional local CLI helper to generate `alexa_auth.json` via `alexapy`.
   - `Dockerfile` (`python:3.12-slim` + `ffmpeg`, multi-arch `amd64`/`arm64`), `docker-compose.yml` (`alexa-relay-data:/app/data` volume, loopback `127.0.0.1:3091:8080`, Coolify-friendly), `.github/workflows/docker.yml` (publishes `:v1-relay` and `:main`/`:latest` on `main`).
-  - `interaction_model.json` — keeps `"stereo test"` invocation and adds `Next`, `Previous`, `Repeat`, `LoopOn/Off`, `ShuffleOn/Off`.
+  - `interaction_model.json` — `"truffle shark"` invocation + playback intents (`PlayTestIntent`, `Next`, `Previous`, `Repeat`, `LoopOn/Off`, `ShuffleOn/Off`).
   - `tests/test_relay.py` — unit tests for state, queue, stale `PlaybackStopped` guarding, LRU cache eviction, range parsing, auth parsing, and Alexa directive routing.
 
 ## Locked Design Decisions (from `/grill-me`)
@@ -23,11 +23,12 @@ Play audio from **BitChord** ([`kushagrasinghx/BitChord`](https://github.com/kus
 - **Source of truth:** VPS holds queue/state + broadcasts live updates over `WS /api/ws`.
 - **Audio & cache:** MP3 / M4A (AAC-LC) pass through directly; FLAC / Opus / OGG / WAV / WebM transcode in background via `ffmpeg` to static **MP3 CBR 256 kbps, 44.1 kHz**. **250 MB rolling LRU cache** (`/app/data/cache`).
 - **Alexa auth:** Protected Settings panel in web UI (cookie JSON, Cookie-Editor array, raw `Cookie` header, or `alexa_auth.json`) + optional `login_amazon.py`. Stored in `/app/data/alexa_auth.json` (`0600`), never in git.
-- **Security:** `ask-sdk-webservice-support` signature + timestamp verification (`VERIFY_ALEXA_SIGNATURE=true`), optional `ALEXA_SKILL_ID` pinning, separate `API_TOKEN` vs `ALEXA_WEBHOOK_TOKEN` vs per-track random `stream_token`. Rotate the old v0 token on deploy.
+- **Security:** `cryptography>=42.0.0` + `certifi` request-signature (`Signature-256` / `Signature`), X.509 chain (`echo-api.amazon.com`), and ±150s timestamp verification (`VERIFY_ALEXA_SIGNATURE=true`), optional `ALEXA_SKILL_ID` pinning, separate `API_TOKEN` vs `ALEXA_WEBHOOK_TOKEN` vs per-track random `stream_token`. (Replaced `ask-sdk-webservice-support`/`oscrypto` which fails on OpenSSL 3.x.)
+- **Rate-limit mitigation:** `/api/np/command` used for `Pause`, `Next`, `Previous`, and `Volume` when active; `/api/behaviors/preview` paced at 1.5s with single `Retry-After` retry.
+- **v1 live status (2026-12-23):** Deployed on Coolify `main`, `amazon.in` cookies connected (`alexaConnected: true`), audio playback + buttons verified working on Echo Dot 4th Gen pair (inherent ~1–4s Echo cloud/buffer latency on manual actions; auto-next uses `ENQUEUE`).
 - **Silent playback:** No `outputSpeech` on normal Play/Skip/Seek/ENQUEUE directives.
 
 ## Next Steps
-1. User deploys **`v1-relay`** in Coolify with fresh `API_TOKEN`, `ALEXA_WEBHOOK_TOKEN`, `ALEXA_SKILL_ID`, updates the Alexa Console Endpoint + `interaction_model.json`, connects `amazon.in` cookies in Settings, and validates real Echo Play/Pause/Next/Prev/Seek/Volume/auto-next + FLAC/Opus transcoding.
-2. Merge `v1-relay` → `main` once validated.
-3. **v2:** Fork [`kushagrasinghx/BitChord`](https://github.com/kushagrasinghx/BitChord) (GPL-3.0, `:app`) and add an Echo Stereo `RemoteSpeaker` client talking to the documented `/api/*` + `/api/ws` endpoints.
-4. *(Optional hardening later:)* move `alexa.truffleshark.com` to DNS-only grey cloud + Caddy so Cloudflare Bot Fight Mode can be turned back on for `truffleshark.com`.
+1. User updates Alexa Console skill name/invocation to **`truffle shark`**, pastes updated `interaction_model.json`, rotates `ALEXA_WEBHOOK_TOKEN`, sets `SKILL_INVOCATION=truffle shark` in Coolify, and redeploys.
+2. **v2:** Fork [`kushagrasinghx/BitChord`](https://github.com/kushagrasinghx/BitChord) (GPL-3.0, `:app`) and add an Echo Stereo `RemoteSpeaker` client talking to the documented `/api/*` + `/api/ws` endpoints.
+3. *(Optional hardening later:)* move `alexa.truffleshark.com` to DNS-only grey cloud + Caddy so Cloudflare Bot Fight Mode can be turned back on for `truffleshark.com`.

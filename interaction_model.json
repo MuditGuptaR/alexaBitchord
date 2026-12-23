@@ -1,18 +1,20 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "stereo test",
+      "invocationName": "truffle shark",
       "intents": [
         {
           "name": "PlayTestIntent",
           "samples": [
             "play",
-            "play test",
-            "play stereo test",
-            "start test",
-            "run stereo test",
             "play music",
-            "play queue"
+            "play queue",
+            "play my queue",
+            "play song",
+            "play truffle shark",
+            "start playing",
+            "start playback",
+            "start music"
           ]
         },
         {
