@@ -614,12 +614,18 @@ class AlexaBridge:
                         return False
         return await self.send_text_command(device_id, f"ask {self.skill_invocation} to play")
 
+    async def trigger_pause_np(self, device_id: str) -> bool:
+        return await self._post_np_command(device_id, {"type": "PauseCommand"})
+
+    async def trigger_pause_text(self, device_id: str) -> bool:
+        return await self.send_text_command(device_id, self.pause_text_command)
+
     async def trigger_pause(self, device_id: str) -> bool:
-        if await self._post_np_command(device_id, {"type": "PauseCommand"}):
+        if await self.trigger_pause_np(device_id):
             return True
         if "429" in self._last_error:
             return False
-        return await self.send_text_command(device_id, self.pause_text_command)
+        return await self.trigger_pause_text(device_id)
 
     async def trigger_next(self, device_id: str) -> bool:
         return await self._post_np_command(device_id, {"type": "NextCommand"})

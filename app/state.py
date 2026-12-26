@@ -35,6 +35,9 @@ class PlayerState:
         self.active_stream_token: str = ""
         self.active_alexa_token: str = ""
         self.token_to_track: dict[str, str] = {}
+        self.control_gen: int = 0
+        self.playback_started_seq: int = 0
+        self.playback_stopped_seq: int = 0
 
         self._ws_clients: set[Any] = set()
         self._lock = asyncio.Lock()
@@ -251,9 +254,16 @@ class PlayerState:
         self.pending_offset_ms = None
         self.last_error = ""
         self.last_event = "PlaybackStarted"
+        self.playback_started_seq += 1
         self.save()
 
-    def mark_playback_stopped(self, offset_ms: int | None = None, *, alexa_token: str = "") -> bool:
+    def mark_playback_stopped(
+        self,
+        offset_ms: int | None = None,
+        *,
+        alexa_token: str = "",
+        from_echo: bool = False,
+    ) -> bool:
         if alexa_token:
             event_tid = self.token_to_track.get(alexa_token)
             cur = self.current_track()
@@ -266,6 +276,8 @@ class PlayerState:
         self.is_playing = False
         self.started_at = None
         self.last_event = "PlaybackStopped"
+        if from_echo:
+            self.playback_stopped_seq += 1
         self.save()
         return True
 
@@ -304,6 +316,7 @@ class PlayerState:
         self.started_at = time.time()
         track.last_used_at = time.time()
         self.last_error = ""
+        self.control_gen += 1
         self.save()
         return track
 

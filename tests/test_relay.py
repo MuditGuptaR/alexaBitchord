@@ -300,6 +300,8 @@ class TestStateAndAlexaRouting(unittest.TestCase):
         self.assertEqual(resp["response"]["directives"][0]["type"], "AudioPlayer.Stop")
         self.assertFalse(self.state.is_playing)
         self.assertEqual(self.state.offset_ms, 42100)
+        self.assertEqual(self.state.playback_stopped_seq, 1)
+        self.assertGreaterEqual(self.state.playback_started_seq, 2)
 
         # ResumeIntent picks up at 42100
         resp, _ = handle_alexa_payload(

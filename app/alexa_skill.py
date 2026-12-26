@@ -141,7 +141,10 @@ def handle_alexa_payload(
 
         if intent in ("AMAZON.PauseIntent", "AMAZON.StopIntent", "AMAZON.CancelIntent"):
             ctx_offset = audio_ctx.get("offsetInMilliseconds")
-            state.mark_playback_stopped(int(ctx_offset) if ctx_offset is not None else None)
+            state.mark_playback_stopped(
+                int(ctx_offset) if ctx_offset is not None else None,
+                from_echo=True,
+            )
             return stop_response(), True
 
         if intent == "AMAZON.NextIntent":
@@ -233,6 +236,7 @@ def handle_alexa_payload(
         changed = state.mark_playback_stopped(
             int(offset) if offset is not None else None,
             alexa_token=token,
+            from_echo=True,
         )
         return empty_response(), changed
 

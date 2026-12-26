@@ -569,6 +569,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await broadcast_all()
         return {"ok": True}
 
+    async def _confirm_echo_started(gen: int, seq_before: int) -> None:
+        # If /api/np/command PlayCommand silently returned 200 without starting Echo,
+        # fall back to SkillConnections.Launch at the saved offset_ms.
+        for _ in range(14):
+            await asyncio.sleep(0.15)
+            if state.control_gen != gen or not state.is_playing:
+                return
+            if state.playback_started_seq > seq_before:
+                return
+        print("[alexa] PlayCommand got no PlaybackStarted ack; falling back to SkillConnections.Launch")
+        ok = await bridge.trigger_play(state.target_device_id)
+        if not ok and state.control_gen == gen:
+            state.is_playing = False
+            state.started_at = None
+            state.save()
+            await broadcast_all()
+
+    async def _confirm_echo_stopped(gen: int, seq_before: int) -> None:
+        # On Echo Stereo Pairs / WHA groups, /api/np/command PauseCommand often
+        # returns HTTP 200 without stopping an AudioPlayer skill — confirm with ack
+        # and fall back to TextCommand ("pause") if Echo didn't stop.
+        for _ in range(12):
+            await asyncio.sleep(0.15)
+            if state.control_gen != gen or state.is_playing:
+                return
+            if state.playback_stopped_seq > seq_before:
+                return
+        print("[alexa] PauseCommand got no PlaybackStopped ack; falling back to TextCommand pause")
+        ok = await bridge.trigger_pause_text(state.target_device_id)
+        if not ok and state.control_gen == gen:
+            await broadcast_all()
+
     async def trigger_and_sync_play(track_id: str, offset_ms: int) -> tuple[Any, bool]:
         track = state.prepare_play_track(track_id, offset_ms=offset_ms)
         # Optimistic UI update so controls feel instant while Alexa fetches/buffers (~1-3s)
@@ -600,10 +632,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target_id = body.track_id
             offset = max(0, body.offset_ms)
 
-        if resuming_same and await bridge.trigger_resume_np(state.target_device_id):
-            state.prepare_play_track(target_id, offset_ms=offset)
-            await broadcast_all()
-            return {"ok": True, "track_id": target_id, "triggered_alexa": True, "alexa_error": ""}
+        if resuming_same:
+            seq_before = state.playback_started_seq
+            if await bridge.trigger_resume_np(state.target_device_id):
+                state.prepare_play_track(target_id, offset_ms=offset)
+                gen = state.control_gen
+                await broadcast_all()
+                asyncio.create_task(_confirm_echo_started(gen, seq_before))
+                return {"ok": True, "track_id": target_id, "triggered_alexa": True, "alexa_error": ""}
 
         try:
             track, triggered = await trigger_and_sync_play(target_id, offset)
@@ -621,9 +657,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/control/pause", dependencies=[Depends(require_api_token)])
     async def api_control_pause() -> dict[str, Any]:
+        seq_before = state.playback_stopped_seq
+        state.control_gen += 1
+        gen = state.control_gen
         state.mark_playback_stopped()
         await broadcast_all()
-        triggered = await bridge.trigger_pause(state.target_device_id)
+        if await bridge.trigger_pause_np(state.target_device_id):
+            asyncio.create_task(_confirm_echo_stopped(gen, seq_before))
+            return {"ok": True, "triggered_alexa": True, "alexa_error": ""}
+        if "429" in bridge.status()["last_error"]:
+            await broadcast_all()
+            return {"ok": True, "triggered_alexa": False, "alexa_error": bridge.status()["last_error"]}
+        triggered = await bridge.trigger_pause_text(state.target_device_id)
         if not triggered:
             await broadcast_all()
         return {
