@@ -45,6 +45,10 @@
           "name": "RewindIntent",
           "slots": [
             {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
+            {
               "name": "seconds",
               "type": "AMAZON.NUMBER"
             }
@@ -57,12 +61,26 @@
             "go back {seconds} seconds",
             "skip back {seconds} seconds",
             "back {seconds} seconds",
-            "seek back {seconds} seconds"
+            "seek back {seconds} seconds",
+            "rewind {minutes} minute",
+            "rewind {minutes} minutes",
+            "go back {minutes} minute",
+            "go back {minutes} minutes",
+            "skip back {minutes} minutes",
+            "back {minutes} minutes",
+            "rewind {minutes} minute {seconds} seconds",
+            "rewind {minutes} minutes {seconds} seconds",
+            "rewind {minutes} minutes and {seconds} seconds",
+            "go back {minutes} minutes and {seconds} seconds"
           ]
         },
         {
           "name": "FastForwardIntent",
           "slots": [
+            {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
             {
               "name": "seconds",
               "type": "AMAZON.NUMBER"
@@ -76,7 +94,55 @@
             "skip forward {seconds} seconds",
             "skip ahead {seconds} seconds",
             "jump ahead {seconds} seconds",
-            "seek forward {seconds} seconds"
+            "seek forward {seconds} seconds",
+            "fast forward {minutes} minute",
+            "fast forward {minutes} minutes",
+            "skip forward {minutes} minutes",
+            "skip ahead {minutes} minute",
+            "skip ahead {minutes} minutes",
+            "jump ahead {minutes} minutes",
+            "fast forward {minutes} minute {seconds} seconds",
+            "fast forward {minutes} minutes {seconds} seconds",
+            "fast forward {minutes} minutes and {seconds} seconds",
+            "skip ahead {minutes} minutes and {seconds} seconds"
+          ]
+        },
+        {
+          "name": "SeekToIntent",
+          "slots": [
+            {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "go to {minutes} minute",
+            "go to {minutes} minutes",
+            "jump to {minutes} minute",
+            "jump to {minutes} minutes",
+            "skip to {minutes} minutes",
+            "go to {seconds} seconds",
+            "jump to {seconds} seconds",
+            "skip to {seconds} seconds",
+            "go to {minutes} minute {seconds} seconds",
+            "go to {minutes} minutes {seconds} seconds",
+            "go to {minutes} minutes and {seconds} seconds",
+            "jump to {minutes} minutes and {seconds} seconds",
+            "skip to {minutes} minutes and {seconds} seconds"
+          ]
+        },
+        {
+          "name": "QueueInfoIntent",
+          "samples": [
+            "how many songs are in the queue",
+            "how many songs left",
+            "queue status",
+            "what is my queue status",
+            "how many tracks in the queue"
           ]
         },
         {

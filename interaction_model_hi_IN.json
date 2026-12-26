@@ -1,0 +1,194 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "ट्रफल शार्क",
+      "intents": [
+        {
+          "name": "PlayTestIntent",
+          "samples": [
+            "गाना चलाओ",
+            "गाने चलाओ",
+            "म्यूजिक चलाओ",
+            "प्ले करो",
+            "शुरू करो",
+            "क्यू चलाओ"
+          ]
+        },
+        {
+          "name": "RewindIntent",
+          "slots": [
+            {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "पीछे करो",
+            "रिवाइंड करो",
+            "पीछे जाओ",
+            "{seconds} सेकंड पीछे करो",
+            "{seconds} सेकंड पीछे जाओ",
+            "{seconds} सेकंड रिवाइंड करो",
+            "{minutes} मिनट पीछे करो",
+            "{minutes} मिनट पीछे जाओ",
+            "{minutes} मिनट रिवाइंड करो",
+            "{minutes} मिनट {seconds} सेकंड पीछे करो",
+            "{minutes} मिनट और {seconds} सेकंड पीछे करो"
+          ]
+        },
+        {
+          "name": "FastForwardIntent",
+          "slots": [
+            {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "आगे करो",
+            "आगे बढ़ाओ",
+            "फॉरवर्ड करो",
+            "{seconds} सेकंड आगे करो",
+            "{seconds} सेकंड आगे बढ़ाओ",
+            "{minutes} मिनट आगे करो",
+            "{minutes} मिनट आगे बढ़ाओ",
+            "{minutes} मिनट {seconds} सेकंड आगे करो",
+            "{minutes} मिनट और {seconds} सेकंड आगे बढ़ाओ"
+          ]
+        },
+        {
+          "name": "SeekToIntent",
+          "slots": [
+            {
+              "name": "minutes",
+              "type": "AMAZON.NUMBER"
+            },
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "{minutes} मिनट पर जाओ",
+            "{seconds} सेकंड पर जाओ",
+            "{minutes} मिनट {seconds} सेकंड पर जाओ",
+            "{minutes} मिनट और {seconds} सेकंड पर जाओ"
+          ]
+        },
+        {
+          "name": "NowPlayingIntent",
+          "samples": [
+            "कौन सा गाना चल रहा है",
+            "यह कौन सा गाना है",
+            "गाने का नाम क्या है",
+            "गाने का नाम बताओ",
+            "अभी क्या चल रहा है",
+            "इसे किसने गाया है",
+            "सिंगर कौन है"
+          ]
+        },
+        {
+          "name": "UpNextIntent",
+          "samples": [
+            "अगला गाना कौन सा है",
+            "आगे कौन सा गाना है",
+            "अगले गाने का नाम बताओ",
+            "इसके बाद क्या चलेगा"
+          ]
+        },
+        {
+          "name": "TimeLeftIntent",
+          "samples": [
+            "कितना समय बाकी है",
+            "कितना टाइम बचा है",
+            "इस गाने में कितना समय बाकी है",
+            "गाना कितना लंबा है"
+          ]
+        },
+        {
+          "name": "QueueInfoIntent",
+          "samples": [
+            "क्यू में कितने गाने हैं",
+            "कितने गाने बाकी हैं",
+            "क्यू स्टेटस बताओ",
+            "क्यू में कितने गाने बचे हैं"
+          ]
+        },
+        {
+          "name": "RepeatOneIntent",
+          "samples": [
+            "यह गाना दोहराओ",
+            "इस गाने को रिपीट करो",
+            "इस गाने को लूप करो",
+            "एक गाना रिपीट करो"
+          ]
+        },
+        {
+          "name": "AMAZON.StartOverIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.PauseIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.ResumeIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NextIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.PreviousIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.RepeatIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.LoopOnIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.LoopOffIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.ShuffleOnIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.ShuffleOffIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        }
+      ],
+      "types": []
+    }
+  }
+}

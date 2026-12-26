@@ -442,6 +442,65 @@ class TestStateAndAlexaRouting(unittest.TestCase):
         self.assertEqual(self.state.repeat_mode, "one")
         self.assertIn("Repeating", rep_resp["response"]["outputSpeech"]["text"])
 
+        # Minutes + seconds rewind / fast-forward / seek-to
+        resp_min, _ = handle_alexa_payload(
+            {
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 150000}},
+                "request": {
+                    "type": "IntentRequest",
+                    "intent": {
+                        "name": "RewindIntent",
+                        "slots": {"minutes": {"value": "1"}, "seconds": {"value": "30"}},
+                    },
+                },
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp_min["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 60000)
+
+        resp_seek, _ = handle_alexa_payload(
+            {
+                "request": {
+                    "type": "IntentRequest",
+                    "intent": {"name": "SeekToIntent", "slots": {"minutes": {"value": "2"}}},
+                },
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp_seek["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 120000)
+
+        # Queue info (English) & NowPlaying / TimeLeft (Hindi)
+        qi_resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "QueueInfoIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("2 songs in the queue", qi_resp["response"]["outputSpeech"]["text"])
+
+        hi_resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "locale": "hi-IN", "intent": {"name": "NowPlayingIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("अभी चल रहा है Track One, Singer A", hi_resp["response"]["outputSpeech"]["text"])
+
+        hi_tl, _ = handle_alexa_payload(
+            {
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 60000}},
+                "request": {"type": "IntentRequest", "locale": "hi-IN", "intent": {"name": "TimeLeftIntent"}},
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("2 मिनट", hi_tl["response"]["outputSpeech"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
