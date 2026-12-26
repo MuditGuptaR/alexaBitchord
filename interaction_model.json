@@ -154,10 +154,22 @@
             "what song is playing",
             "song name",
             "track name",
-            "who sings this",
-            "who is the artist",
             "tell me the song name",
             "current song"
+          ]
+        },
+        {
+          "name": "ArtistIntent",
+          "samples": [
+            "who sings this",
+            "who sings this song",
+            "who is the singer",
+            "who are the singers",
+            "who sang this",
+            "who is the artist",
+            "singer name",
+            "artist name",
+            "tell me the singer"
           ]
         },
         {

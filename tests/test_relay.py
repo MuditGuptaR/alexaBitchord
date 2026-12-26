@@ -501,6 +501,22 @@ class TestStateAndAlexaRouting(unittest.TestCase):
         )
         self.assertIn("2 मिनट", hi_tl["response"]["outputSpeech"]["text"])
 
+        art_en, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "ArtistIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("sung by Singer A", art_en["response"]["outputSpeech"]["text"])
+
+        art_hi, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "locale": "hi-IN", "intent": {"name": "ArtistIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("Singer A ने गाया है", art_hi["response"]["outputSpeech"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

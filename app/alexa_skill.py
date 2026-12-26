@@ -309,6 +309,24 @@ def handle_alexa_payload(
             )
             return speech_response(msg, end_session=True), False
 
+        if intent == "ArtistIntent":
+            track = state.current_track()
+            if track is None:
+                return speech_response("अभी क्यू में कोई गाना नहीं है।" if hi else "Nothing is queued right now.", end_session=True), False
+            if track.artist:
+                msg = (
+                    f"{track.title} को {track.artist} ने गाया है।"
+                    if hi
+                    else f"{track.title} is sung by {track.artist}."
+                )
+            else:
+                msg = (
+                    f"मेरे पास {track.title} के सिंगर का नाम नहीं है।"
+                    if hi
+                    else f"I don't have the singer's name for {track.title}."
+                )
+            return speech_response(msg, end_session=True), False
+
         if intent == "UpNextIntent":
             nxt = state.peek_next_track()
             if nxt is None or (nxt == state.current_track() and state.repeat_mode != "one"):
