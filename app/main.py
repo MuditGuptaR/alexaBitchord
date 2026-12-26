@@ -8,7 +8,7 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from fastapi import (
     Depends,
@@ -396,11 +396,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/tracks/url", dependencies=[Depends(require_api_token)])
     async def api_register_proxy_url(body: ProxyUrlBody) -> dict[str, Any]:
+        def _decline(reason: str) -> dict[str, Any]:
+            host = urlparse(body.url).hostname or ""
+            print(f"[proxy] declined host={host} mime={clean_mime} reason={reason}")
+            return {"mode": "upload_required", "reason": reason}
+
         clean_mime = body.mime_type.lower().split(";", 1)[0].strip()
         if clean_mime not in PROXY_SAFE_MIMES and ext_for_mime(clean_mime, body.url) not in (".mp3", ".m4a", ".aac", ".mp4"):
-            return {"mode": "upload_required", "reason": f"mime requires transcode ({clean_mime})"}
+            return _decline(f"mime requires transcode ({clean_mime})")
         if not await asyncio.to_thread(is_public_http_url, body.url, resolve_dns=True):
-            return {"mode": "upload_required", "reason": "non-public url"}
+            return _decline("non-public url")
 
         import aiohttp
 
@@ -411,19 +416,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 url = body.url
                 for _ in range(4):
                     if not await asyncio.to_thread(is_public_http_url, url, resolve_dns=True):
-                        return {"mode": "upload_required", "reason": "redirect blocked"}
+                        return _decline("redirect blocked")
                     async with session.get(url, headers=probe_headers, allow_redirects=False) as resp:
                         if resp.status in (301, 302, 303, 307, 308):
                             loc = resp.headers.get("Location", "")
                             if not loc:
-                                return {"mode": "upload_required", "reason": "bad redirect"}
+                                return _decline("bad redirect")
                             url = urljoin(url, loc)
                             continue
                         if resp.status not in (200, 206):
-                            return {"mode": "upload_required", "reason": f"origin HTTP {resp.status}"}
+                            return _decline(f"origin HTTP {resp.status}")
                         resp_mime = resp.headers.get("Content-Type", clean_mime).lower().split(";", 1)[0].strip()
                         if resp_mime and resp_mime not in PROXY_SAFE_MIMES and resp_mime != "application/octet-stream":
-                            return {"mode": "upload_required", "reason": f"origin content-type {resp_mime}"}
+                            return _decline(f"origin content-type {resp_mime}")
                         total = parse_content_range_total(resp.headers.get("Content-Range"))
                         if total <= 0 and resp.status == 200:
                             try:
@@ -433,7 +438,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # Confirm origin actually serves bytes
                         first = await resp.content.read(16)
                         if not first:
-                            return {"mode": "upload_required", "reason": "empty origin body"}
+                            return _decline("empty origin body")
                         track = media_store.new_proxy_track(
                             remote_url=url,
                             remote_headers=fwd_headers,
@@ -446,10 +451,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         )
                         state.add_track(track, enqueue=True)
                         await broadcast_all()
+                        host = urlparse(url).hostname or ""
+                        print(f"[proxy] accepted id={track.id} host={host} mime={track.mime_type} bytes={total}")
                         return {"mode": "proxy", "track": track.public_dict(), "total_bytes": total}
         except Exception as exc:
-            return {"mode": "upload_required", "reason": f"probe failed: {exc}"}
-        return {"mode": "upload_required", "reason": "too many redirects"}
+            return _decline(f"probe failed: {exc}")
+        return _decline("too many redirects")
 
     @app.post("/api/tracks/stream/start", dependencies=[Depends(require_api_token)])
     async def api_stream_start(body: StreamStartBody) -> dict[str, Any]:
@@ -586,18 +593,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             state.save()
             await broadcast_all()
 
-    async def _confirm_echo_stopped(gen: int, seq_before: int) -> None:
+    async def _confirm_echo_stopped(gen: int, seq_before: int, target_id: str) -> None:
         # On Echo Stereo Pairs / WHA groups, /api/np/command PauseCommand often
-        # returns HTTP 200 without stopping an AudioPlayer skill — confirm with ack
-        # and fall back to TextCommand ("pause") if Echo didn't stop.
-        for _ in range(12):
+        # returns HTTP 200 without stopping an AudioPlayer skill — confirm with ack,
+        # try PauseCommand on clusterMembers (no behaviors 429 quota), then fall back
+        # to TextCommand ("pause").
+        for _ in range(10):
             await asyncio.sleep(0.15)
             if state.control_gen != gen or state.is_playing:
                 return
             if state.playback_stopped_seq > seq_before:
+                print(f"[alexa] pause confirmed via PlaybackStopped target={target_id[-10:]}")
                 return
-        print("[alexa] PauseCommand got no PlaybackStopped ack; falling back to TextCommand pause")
-        ok = await bridge.trigger_pause_text(state.target_device_id)
+
+        members = bridge.cluster_member_ids(target_id)
+        if members:
+            print(
+                f"[alexa] PauseCommand no ack on target={target_id[-10:]}; "
+                f"trying clusterMembers={[m[-10:] for m in members]}"
+            )
+            for member_id in members:
+                if state.control_gen != gen or state.is_playing:
+                    return
+                ok = await bridge.trigger_pause_np(member_id)
+                print(f"[alexa] pause np member={member_id[-10:]} ok={ok} err={bridge.status()['last_error']!r}")
+            for _ in range(7):
+                await asyncio.sleep(0.15)
+                if state.control_gen != gen or state.is_playing:
+                    return
+                if state.playback_stopped_seq > seq_before:
+                    print("[alexa] pause confirmed via PlaybackStopped after clusterMembers")
+                    return
+
+        print(f"[alexa] PauseCommand no PlaybackStopped ack; falling back to TextCommand pause target={target_id[-10:]}")
+        ok = await bridge.trigger_pause_text(target_id)
+        print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={ok} err={bridge.status()['last_error']!r}")
         if not ok and state.control_gen == gen:
             await broadcast_all()
 
@@ -657,18 +687,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/control/pause", dependencies=[Depends(require_api_token)])
     async def api_control_pause() -> dict[str, Any]:
+        target_id = state.target_device_id
         seq_before = state.playback_stopped_seq
         state.control_gen += 1
         gen = state.control_gen
         state.mark_playback_stopped()
         await broadcast_all()
-        if await bridge.trigger_pause_np(state.target_device_id):
-            asyncio.create_task(_confirm_echo_stopped(gen, seq_before))
+        np_ok = await bridge.trigger_pause_np(target_id)
+        print(f"[alexa] pause np target={target_id[-10:]} ok={np_ok} err={bridge.status()['last_error']!r}")
+        if np_ok:
+            asyncio.create_task(_confirm_echo_stopped(gen, seq_before, target_id))
             return {"ok": True, "triggered_alexa": True, "alexa_error": ""}
         if "429" in bridge.status()["last_error"]:
             await broadcast_all()
             return {"ok": True, "triggered_alexa": False, "alexa_error": bridge.status()["last_error"]}
-        triggered = await bridge.trigger_pause_text(state.target_device_id)
+        triggered = await bridge.trigger_pause_text(target_id)
+        print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={triggered} err={bridge.status()['last_error']!r}")
         if not triggered:
             await broadcast_all()
         return {

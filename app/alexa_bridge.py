@@ -131,6 +131,20 @@ class AlexaBridge:
     def list_devices(self) -> list[dict[str, Any]]:
         return list(self._devices)
 
+    def cluster_member_ids(self, device_id: str) -> list[str]:
+        dev = self._devices_by_id.get(device_id)
+        if not dev and self._devices:
+            dev = self._devices_by_id.get(self._devices[0]["id"])
+        if not dev:
+            return []
+        own = str(dev.get("serialNumber") or device_id)
+        members = dev.get("clusterMembers") or []
+        return [
+            m
+            for m in members
+            if isinstance(m, str) and m and m != own and m in self._devices_by_id
+        ]
+
     def _save_auth(self, data: dict[str, Any]) -> None:
         self.auth_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.auth_file.with_suffix(".tmp")
