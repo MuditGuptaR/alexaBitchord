@@ -120,7 +120,8 @@ class AlexaBridge:
 
     def status(self) -> dict[str, Any]:
         auth_mode = "none"
-        if self._login is not None or self._auth_data.get("oauth") or self._auth_data.get("refresh_token"):
+        oauth_data = self._auth_data.get("oauth") if isinstance(self._auth_data.get("oauth"), dict) else {}
+        if self._login is not None or oauth_data.get("refresh_token") or self._auth_data.get("refresh_token"):
             auth_mode = "oauth"
         elif self._direct_session is not None or self._auth_data.get("cookies"):
             auth_mode = "cookies"
@@ -145,7 +146,7 @@ class AlexaBridge:
             if not self._connected:
                 if not await self._try_refresh_oauth_locked():
                     raise RuntimeError("Alexa bridge not connected")
-            elif force_refresh and self._login is not None:
+            elif force_refresh and (self._login is not None or self._current_refresh_token()):
                 await self._try_refresh_oauth_locked()
             if not self.skill_id:
                 raise RuntimeError("ALEXA_SKILL_ID is not configured on relay")
@@ -435,12 +436,95 @@ class AlexaBridge:
                 data["cookies"] = cookies
         self._save_auth(data)
 
+    async def _exchange_refresh_token_for_cookies(
+        self,
+        refresh_token: str,
+        domain: str,
+    ) -> tuple[dict[str, str], str]:
+        """Exchange a long-lived Atnr|... refresh_token for regional web cookies."""
+        import aiohttp
+
+        form = {
+            "app_name": "Alexa Media Player",
+            "app_version": "2.2.556530.0",
+            "di.sdk.version": "6.12.4",
+            "domain": f".{domain}",
+            "source_token": refresh_token,
+            "package_name": "com.amazon.echo",
+            "di.hw.version": "iPhone",
+            "platform": "iOS",
+            "requested_token_type": "auth_cookies",
+            "source_token_type": "refresh_token",
+            "di.os.name": "iOS",
+            "di.os.version": "16.6",
+            "current_version": "6.12.4",
+            "previous_version": "6.12.4",
+        }
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        hosts = [f"www.{domain}"]
+        if domain != "amazon.com":
+            hosts.append("www.amazon.com")
+
+        errors: list[str] = []
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            for host in hosts:
+                url = f"https://{host}/ap/exchangetoken/cookies"
+                try:
+                    async with session.post(url, data=form, headers=headers, allow_redirects=False) as resp:
+                        text = await resp.text()
+                        if resp.status != 200:
+                            errors.append(f"{host} -> HTTP {resp.status}: {text[:120]}")
+                            continue
+                        payload = json.loads(text)
+                        cookie_map = ((payload.get("response") or {}).get("tokens") or {}).get("cookies") or {}
+                        cookies: dict[str, str] = {}
+                        for items in cookie_map.values():
+                            if not isinstance(items, list):
+                                continue
+                            for item in items:
+                                if not isinstance(item, dict) or not item.get("Name"):
+                                    continue
+                                val = str(item.get("Value") or "")
+                                if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+                                    val = val[1:-1]
+                                cookies[str(item["Name"])] = val
+                        if cookies:
+                            print(f"[alexa] exchanged refresh_token via {host} for {len(cookies)} .{domain} cookies")
+                            return cookies, ""
+                        errors.append(f"{host} -> 200 OK but no cookies returned")
+                except Exception as exc:
+                    errors.append(f"{host} -> {exc}")
+        return {}, "; ".join(errors)
+
+    def _current_refresh_token(self) -> str:
+        oauth = self._auth_data.get("oauth") if isinstance(self._auth_data.get("oauth"), dict) else {}
+        return str(oauth.get("refresh_token") or self._auth_data.get("refresh_token") or "").strip()
+
     async def _try_refresh_oauth_locked(self) -> bool:
+        refresh_token = self._current_refresh_token()
+        if refresh_token:
+            fresh_cookies, diag = await self._exchange_refresh_token_for_cookies(refresh_token, self._direct_domain)
+            if fresh_cookies:
+                try:
+                    await self._connect_cookies_locked(self._direct_domain, fresh_cookies)
+                    data = dict(self._auth_data)
+                    data["domain"] = self._direct_domain
+                    data["cookies"] = fresh_cookies
+                    self._save_auth(data)
+                    print("[alexa] OAuth cookies auto-refreshed from refresh_token")
+                    return True
+                except Exception as exc:
+                    self._last_error = f"Refreshed cookies rejected: {exc}"
+                    print(f"[alexa] {self._last_error}")
+                    return False
+            print(f"[alexa] refresh_token exchange failed: {diag}")
+
         if self._login is None:
             return False
         login = self._login
         try:
             await login.refresh_access_token()
+            await login.exchange_token_for_cookies()
             session = getattr(login, "session", None) or getattr(login, "_session", None)
             cookies: dict[str, str] = {}
             if session is not None:
@@ -450,7 +534,7 @@ class AlexaBridge:
             await login.login(cookies=cookies or None)
             if not await login.test_loggedin():
                 self._connected = False
-                self._last_error = "OAuth refresh_token rejected or expired. Re-run `python login_amazon.py`."
+                self._last_error = "OAuth refresh_token rejected or expired."
                 return False
             self._connected = True
             self._last_error = ""
@@ -470,6 +554,19 @@ class AlexaBridge:
         oauth: dict[str, Any],
         cookies: dict[str, str] | None,
     ) -> None:
+        refresh_token = str(oauth.get("refresh_token") or "").strip()
+        exchange_diag = ""
+        if refresh_token:
+            fresh_cookies, exchange_diag = await self._exchange_refresh_token_for_cookies(refresh_token, domain)
+            if fresh_cookies:
+                await self._connect_cookies_locked(domain, fresh_cookies)
+                saved = dict(data)
+                saved["domain"] = domain
+                saved["oauth"] = oauth
+                saved["cookies"] = fresh_cookies
+                self._save_auth(saved)
+                return
+
         from alexapy import AlexaAPI, AlexaLogin
 
         auth_dir = self.auth_file.parent
@@ -481,17 +578,21 @@ class AlexaBridge:
             oauth=oauth,
             oauth_login=True,
         )
+        fallback_err = ""
         try:
             await login.refresh_access_token()
-        except Exception:
-            pass
+            await login.exchange_token_for_cookies()
+        except Exception as exc:
+            fallback_err = str(exc)
         await login.login(cookies=cookies)
         ok = await login.test_loggedin()
         self._last_checked = time.time()
         if not ok:
             await login.close()
             self._connected = False
-            self._last_error = "OAuth refresh_token rejected or expired. Re-run `python login_amazon.py`."
+            detail = exchange_diag or fallback_err
+            suffix = f" ({detail})" if detail else ""
+            self._last_error = f"OAuth refresh_token rejected or expired{suffix}."
             raise RuntimeError(self._last_error)
 
         self._login = login
@@ -505,7 +606,7 @@ class AlexaBridge:
         elif isinstance(raw_devices, list):
             self._ingest_devices(raw_devices)
 
-    async def _fetch_devices_direct_locked(self) -> None:
+    async def _fetch_devices_direct_locked(self, *, _retried_oauth: bool = False) -> None:
         session, headers, domain = self._active_session()
         async with session.get(
             f"https://alexa.{domain}/api/devices-v2/device?cached=false",
@@ -513,6 +614,9 @@ class AlexaBridge:
             allow_redirects=False,
         ) as resp:
             if resp.status in (401, 403):
+                if not _retried_oauth and await self._try_refresh_oauth_locked():
+                    await self._fetch_devices_direct_locked(_retried_oauth=True)
+                    return
                 self._connected = False
                 self._last_error = f"Alexa devices API returned HTTP {resp.status}; session expired."
                 raise RuntimeError(self._last_error)
