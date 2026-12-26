@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -655,10 +656,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     print("[alexa] pause confirmed via PlaybackStopped after clusterMembers")
                     return
 
-        print(f"[alexa] PauseCommand no PlaybackStopped ack; falling back to TextCommand pause target={target_id[-10:]}")
-        ok = await bridge.trigger_pause_text(target_id)
-        print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={ok} err={bridge.status()['last_error']!r}")
+        if bridge.skill_id:
+            print(f"[alexa] pause no ack; falling back to SkillConnections.Launch STOP target={target_id[-10:]}")
+            ok = await bridge.trigger_play(target_id)
+            print(f"[alexa] pause skill-stop target={target_id[-10:]} ok={ok} err={bridge.status()['last_error']!r}")
+        else:
+            print(f"[alexa] PauseCommand no PlaybackStopped ack; falling back to TextCommand pause target={target_id[-10:]}")
+            ok = await bridge.trigger_pause_text(target_id)
+            print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={ok} err={bridge.status()['last_error']!r}")
         if not ok and state.control_gen == gen:
+            state.clear_remote_stop()
+            state.is_playing = True
+            state.started_at = time.time()
+            state.save()
             await broadcast_all()
 
     async def trigger_and_sync_play(track_id: str, offset_ms: int) -> tuple[Any, bool]:
@@ -718,22 +728,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/control/pause", dependencies=[Depends(require_api_token)])
     async def api_control_pause() -> dict[str, Any]:
         target_id = state.target_device_id
+        was_playing = state.is_playing
         seq_before = state.playback_stopped_seq
         state.control_gen += 1
         gen = state.control_gen
         state.mark_playback_stopped()
+        state.request_remote_stop(15.0)
         await broadcast_all()
         np_ok = await bridge.trigger_pause_np(target_id)
         print(f"[alexa] pause np target={target_id[-10:]} ok={np_ok} err={bridge.status()['last_error']!r}")
         if np_ok:
             asyncio.create_task(_confirm_echo_stopped(gen, seq_before, target_id))
             return {"ok": True, "triggered_alexa": True, "alexa_error": ""}
-        if "429" in bridge.status()["last_error"]:
-            await broadcast_all()
-            return {"ok": True, "triggered_alexa": False, "alexa_error": bridge.status()["last_error"]}
-        triggered = await bridge.trigger_pause_text(target_id)
-        print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={triggered} err={bridge.status()['last_error']!r}")
+        if bridge.skill_id:
+            triggered = await bridge.trigger_play(target_id)
+            print(f"[alexa] pause skill-stop target={target_id[-10:]} ok={triggered} err={bridge.status()['last_error']!r}")
+        else:
+            triggered = await bridge.trigger_pause_text(target_id)
+            print(f"[alexa] pause TextCommand target={target_id[-10:]} ok={triggered} err={bridge.status()['last_error']!r}")
         if not triggered:
+            state.clear_remote_stop()
+            if was_playing and state.control_gen == gen:
+                state.is_playing = True
+                state.started_at = time.time()
+                state.save()
             await broadcast_all()
         return {
             "ok": True,

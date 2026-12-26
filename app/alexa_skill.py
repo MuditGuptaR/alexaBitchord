@@ -64,11 +64,14 @@ def play_response(directive: dict[str, Any], speech: str | None = None) -> dict[
     return {"version": "1.0", "response": resp}
 
 
-def stop_response() -> dict[str, Any]:
+def stop_response(*, clear_queue: bool = False) -> dict[str, Any]:
+    directives = [{"type": "AudioPlayer.Stop"}]
+    if clear_queue:
+        directives.append({"type": "AudioPlayer.ClearQueue", "clearBehavior": "CLEAR_ALL"})
     return {
         "version": "1.0",
         "response": {
-            "directives": [{"type": "AudioPlayer.Stop"}],
+            "directives": directives,
             "shouldEndSession": True,
         },
     }
@@ -139,6 +142,14 @@ def handle_alexa_payload(
     print(f"[alexa] type={req_type} device={str(device_id)[-10:]}")
 
     if req_type == "LaunchRequest":
+        if state.consume_stop_request():
+            ctx_offset = audio_ctx.get("offsetInMilliseconds")
+            state.mark_playback_stopped(
+                int(ctx_offset) if ctx_offset is not None else None,
+                from_echo=True,
+            )
+            print(f"[alexa] -> STOP (remote pause) offset_ms={state.offset_ms}")
+            return stop_response(clear_queue=True), True
         return _play_current(state, public_base_url, host_header), True
 
     if req_type == "IntentRequest":

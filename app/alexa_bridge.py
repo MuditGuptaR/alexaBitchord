@@ -114,6 +114,7 @@ class AlexaBridge:
         self._last_checked: float = 0.0
         self._last_behavior_ts: float = 0.0
         self._behavior_cooldown_until: float = 0.0
+        self._np_disabled_until: float = 0.0
         self.last_np_fanned_out: bool = False
         self._lock = asyncio.Lock()
 
@@ -510,6 +511,8 @@ class AlexaBridge:
             self.last_np_fanned_out = False
             if not self._connected:
                 return False
+            if time.monotonic() < self._np_disabled_until:
+                return False
             try:
                 dev = self._resolve_device(device_id)
                 ok, status = await self._post_np_command_single(dev, payload)
@@ -520,6 +523,7 @@ class AlexaBridge:
                 if status == 404:
                     serial = str(dev.get("serialNumber") or device_id)
                     members = self.cluster_member_ids(serial)
+                    any_ok = False
                     if members:
                         self.last_np_fanned_out = True
                         is_pause = payload.get("type") == "PauseCommand"
@@ -527,7 +531,6 @@ class AlexaBridge:
                             f"[alexa] np/command 404 on group={serial[-10:]}; "
                             f"trying clusterMembers={[m[-10:] for m in members]}"
                         )
-                        any_ok = False
                         for member_id in members:
                             mdev = self._devices_by_id.get(member_id)
                             if not mdev:
@@ -544,6 +547,9 @@ class AlexaBridge:
                         if any_ok:
                             self._last_error = ""
                             return True
+                    # Endpoint returned 404 on both group and members; pause probing it for 5m
+                    self._np_disabled_until = time.monotonic() + 300.0
+                    print("[alexa] np/command returned 404; skipping np/command for 300s")
                 return False
             except Exception as exc:
                 self._last_error = str(exc)

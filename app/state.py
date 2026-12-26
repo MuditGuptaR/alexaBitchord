@@ -38,6 +38,7 @@ class PlayerState:
         self.control_gen: int = 0
         self.playback_started_seq: int = 0
         self.playback_stopped_seq: int = 0
+        self.stop_requested_until: float = 0.0
 
         self._ws_clients: set[Any] = set()
         self._lock = asyncio.Lock()
@@ -242,6 +243,19 @@ class PlayerState:
             self.current_index = self.queue.index(tid)
         return self.tracks.get(tid)
 
+    def request_remote_stop(self, window_seconds: float = 15.0) -> None:
+        self.stop_requested_until = time.time() + window_seconds
+
+    def clear_remote_stop(self) -> None:
+        self.stop_requested_until = 0.0
+
+    def consume_stop_request(self) -> bool:
+        if self.stop_requested_until > time.time():
+            self.stop_requested_until = 0.0
+            return True
+        self.stop_requested_until = 0.0
+        return False
+
     def mark_playback_started(self, alexa_token: str, offset_ms: int) -> None:
         track = self.select_track_by_alexa_token(alexa_token)
         if track:
@@ -255,6 +269,7 @@ class PlayerState:
         self.last_error = ""
         self.last_event = "PlaybackStarted"
         self.playback_started_seq += 1
+        self.stop_requested_until = 0.0
         self.save()
 
     def mark_playback_stopped(
@@ -319,6 +334,7 @@ class PlayerState:
         track.last_used_at = time.time()
         self.last_error = ""
         self.control_gen += 1
+        self.stop_requested_until = 0.0
         self.save()
         return track
 
