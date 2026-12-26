@@ -852,10 +852,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "volume": vol, "triggered_alexa": triggered}
 
     @app.get("/api/alexa/trigger-config", dependencies=[Depends(require_api_token)])
-    async def api_alexa_trigger_config(device_id: str = Query(default="")) -> dict[str, Any]:
+    async def api_alexa_trigger_config(
+        device_id: str = Query(default=""),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
         target = device_id.strip() or state.target_device_id
         try:
-            return await bridge.export_trigger_config(target)
+            return await bridge.export_trigger_config(target, force_refresh=refresh)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

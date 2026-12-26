@@ -119,9 +119,15 @@ class AlexaBridge:
         self._lock = asyncio.Lock()
 
     def status(self) -> dict[str, Any]:
+        auth_mode = "none"
+        if self._login is not None or self._auth_data.get("oauth") or self._auth_data.get("refresh_token"):
+            auth_mode = "oauth"
+        elif self._direct_session is not None or self._auth_data.get("cookies"):
+            auth_mode = "cookies"
         return {
             "configured": self.auth_file.is_file(),
             "connected": self._connected,
+            "auth_mode": auth_mode,
             "domain": self.amazon_domain,
             "locale": self.locale,
             "skill_invocation": self.skill_invocation,
@@ -133,11 +139,14 @@ class AlexaBridge:
     def list_devices(self) -> list[dict[str, Any]]:
         return list(self._devices)
 
-    async def export_trigger_config(self, device_id: str = "") -> dict[str, Any]:
+    async def export_trigger_config(self, device_id: str = "", *, force_refresh: bool = False) -> dict[str, Any]:
         """Return minimal in-memory trigger payload so the authenticated phone app can call Amazon from its home IP."""
         async with self._lock:
             if not self._connected:
-                raise RuntimeError("Alexa bridge not connected")
+                if not await self._try_refresh_oauth_locked():
+                    raise RuntimeError("Alexa bridge not connected")
+            elif force_refresh and self._login is not None:
+                await self._try_refresh_oauth_locked()
             if not self.skill_id:
                 raise RuntimeError("ALEXA_SKILL_ID is not configured on relay")
             dev = self._resolve_device(device_id)
@@ -399,6 +408,61 @@ class AlexaBridge:
                 await session.close()
             raise
 
+    def _persist_oauth_state_locked(self) -> None:
+        if self._login is None:
+            return
+        login = self._login
+        data = dict(self._auth_data)
+        data["domain"] = self._direct_domain
+        oauth_existing = data.get("oauth") if isinstance(data.get("oauth"), dict) else {}
+        oauth = dict(oauth_existing)
+        for attr in ("refresh_token", "access_token", "mac_dms", "device_info", "expires_in"):
+            val = getattr(login, attr, None)
+            if val is not None:
+                oauth[attr] = val
+        if oauth.get("refresh_token"):
+            data["oauth"] = oauth
+        session = getattr(login, "session", None) or getattr(login, "_session", None)
+        if session is not None:
+            cookies: dict[str, str] = {}
+            try:
+                for c in session.cookie_jar:
+                    if c.key and c.value:
+                        cookies[str(c.key)] = str(c.value)
+            except Exception:
+                pass
+            if cookies:
+                data["cookies"] = cookies
+        self._save_auth(data)
+
+    async def _try_refresh_oauth_locked(self) -> bool:
+        if self._login is None:
+            return False
+        login = self._login
+        try:
+            await login.refresh_access_token()
+            session = getattr(login, "session", None) or getattr(login, "_session", None)
+            cookies: dict[str, str] = {}
+            if session is not None:
+                for c in session.cookie_jar:
+                    if c.key and c.value:
+                        cookies[str(c.key)] = str(c.value)
+            await login.login(cookies=cookies or None)
+            if not await login.test_loggedin():
+                self._connected = False
+                self._last_error = "OAuth refresh_token rejected or expired. Re-run `python login_amazon.py`."
+                return False
+            self._connected = True
+            self._last_error = ""
+            self._last_checked = time.time()
+            self._persist_oauth_state_locked()
+            print("[alexa] OAuth session auto-refreshed from refresh_token")
+            return True
+        except Exception as exc:
+            self._last_error = f"OAuth refresh failed: {exc}"
+            print(f"[alexa] {self._last_error}")
+            return False
+
     async def _connect_oauth_locked(
         self,
         data: dict[str, Any],
@@ -434,6 +498,7 @@ class AlexaBridge:
         self._connected = True
         self._last_error = ""
         self._customer_id = getattr(login, "customer_id", "") or ""
+        self._persist_oauth_state_locked()
         raw_devices = await AlexaAPI.get_devices(login)
         if isinstance(raw_devices, dict):
             self._ingest_devices(raw_devices.get("devices") or [])
@@ -463,7 +528,12 @@ class AlexaBridge:
             elif self._login is not None:
                 from alexapy import AlexaAPI
 
-                raw_devices = await AlexaAPI.get_devices(self._login)
+                try:
+                    raw_devices = await AlexaAPI.get_devices(self._login)
+                except Exception:
+                    if not await self._try_refresh_oauth_locked():
+                        raise
+                    raw_devices = await AlexaAPI.get_devices(self._login)
                 if isinstance(raw_devices, dict):
                     self._ingest_devices(raw_devices.get("devices") or [])
                 elif isinstance(raw_devices, list):
@@ -585,7 +655,14 @@ class AlexaBridge:
                 self._last_error = str(exc)
                 return False
 
-    async def _post_sequence(self, device: dict[str, Any], op_type: str, op_payload: dict[str, Any]) -> None:
+    async def _post_sequence(
+        self,
+        device: dict[str, Any],
+        op_type: str,
+        op_payload: dict[str, Any],
+        *,
+        _retried_oauth: bool = False,
+    ) -> None:
         if not self._connected:
             raise RuntimeError("Alexa bridge not connected")
 
@@ -626,6 +703,9 @@ class AlexaBridge:
         self._last_behavior_ts = time.monotonic()
         async with session.post(url, json=body, headers=headers) as resp:
             if resp.status in (401, 403):
+                if not _retried_oauth and await self._try_refresh_oauth_locked():
+                    await self._post_sequence(device, op_type, op_payload, _retried_oauth=True)
+                    return
                 self._connected = False
                 self._last_error = f"Alexa returned {resp.status}; session likely expired."
                 raise RuntimeError(self._last_error)

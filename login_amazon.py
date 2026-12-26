@@ -55,10 +55,15 @@ async def run_login(domain: str, email: str, password: str, otp: str, out_file: 
         refresh_token = getattr(login, "refresh_token", None)
         access_token = getattr(login, "access_token", None)
         if refresh_token:
-            payload["oauth"] = {
+            oauth_obj: dict[str, object] = {
                 "refresh_token": refresh_token,
                 "access_token": access_token or "",
             }
+            for attr in ("mac_dms", "device_info", "expires_in"):
+                val = getattr(login, attr, None)
+                if val is not None:
+                    oauth_obj[attr] = val
+            payload["oauth"] = oauth_obj
         out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"Saved {out_file}. Paste its contents into the relay Settings panel (do NOT commit it to git).")
     finally:
