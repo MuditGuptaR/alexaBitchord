@@ -86,15 +86,22 @@ class StreamStartBody(BaseModel):
 
 class ControlSeekBody(BaseModel):
     offset_ms: int
+    skip_alexa: bool = False
 
 
 class ControlPlayBody(BaseModel):
     track_id: str | None = None
     offset_ms: int = 0
+    skip_alexa: bool = False
+
+
+class ControlPauseBody(BaseModel):
+    skip_alexa: bool = False
 
 
 class ControlVolumeBody(BaseModel):
     volume: int
+    skip_alexa: bool = False
 
 
 class ControlModeBody(BaseModel):
@@ -704,6 +711,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target_id = body.track_id
             offset = max(0, body.offset_ms)
 
+        if body.skip_alexa:
+            try:
+                track = state.prepare_play_track(target_id, offset_ms=offset)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail="track not found") from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            await broadcast_all()
+            return {"ok": True, "track_id": track.id, "triggered_alexa": True, "skip_alexa": True, "alexa_error": ""}
+
         if resuming_same:
             seq_before = state.playback_started_seq
             if await bridge.trigger_resume_np(state.target_device_id):
@@ -728,7 +745,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/api/control/pause", dependencies=[Depends(require_api_token)])
-    async def api_control_pause() -> dict[str, Any]:
+    async def api_control_pause(body: ControlPauseBody | None = None) -> dict[str, Any]:
         target_id = state.target_device_id
         was_playing = state.is_playing
         seq_before = state.playback_stopped_seq
@@ -737,6 +754,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state.mark_playback_stopped()
         state.request_remote_stop(15.0)
         await broadcast_all()
+        if body is not None and body.skip_alexa:
+            return {"ok": True, "triggered_alexa": True, "skip_alexa": True, "alexa_error": ""}
         np_ok = await bridge.trigger_pause_np(target_id)
         print(f"[alexa] pause np target={target_id[-10:]} ok={np_ok} err={bridge.status()['last_error']!r}")
         if np_ok:
@@ -808,6 +827,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         offset = max(0, body.offset_ms)
         if cur.duration_ms > 0:
             offset = min(offset, cur.duration_ms)
+        if body.skip_alexa:
+            state.prepare_play_track(cur.id, offset_ms=offset)
+            await broadcast_all()
+            return {"ok": True, "offset_ms": offset, "triggered_alexa": True, "skip_alexa": True, "alexa_error": ""}
         _, triggered = await trigger_and_sync_play(cur.id, offset)
         return {
             "ok": True,
@@ -821,9 +844,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         vol = max(0, min(100, body.volume))
         state.volume = vol
         state.save()
+        if body.skip_alexa:
+            await broadcast_all()
+            return {"ok": True, "volume": vol, "triggered_alexa": True, "skip_alexa": True}
         triggered = await bridge.set_volume(state.target_device_id, vol)
         await broadcast_all()
         return {"ok": True, "volume": vol, "triggered_alexa": triggered}
+
+    @app.get("/api/alexa/trigger-config", dependencies=[Depends(require_api_token)])
+    async def api_alexa_trigger_config(device_id: str = Query(default="")) -> dict[str, Any]:
+        target = device_id.strip() or state.target_device_id
+        try:
+            return await bridge.export_trigger_config(target)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/api/control/mode", dependencies=[Depends(require_api_token)])
     async def api_control_mode(body: ControlModeBody) -> dict[str, Any]:

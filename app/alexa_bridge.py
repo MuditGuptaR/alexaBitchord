@@ -133,6 +133,36 @@ class AlexaBridge:
     def list_devices(self) -> list[dict[str, Any]]:
         return list(self._devices)
 
+    async def export_trigger_config(self, device_id: str = "") -> dict[str, Any]:
+        """Return minimal in-memory trigger payload so the authenticated phone app can call Amazon from its home IP."""
+        async with self._lock:
+            if not self._connected:
+                raise RuntimeError("Alexa bridge not connected")
+            if not self.skill_id:
+                raise RuntimeError("ALEXA_SKILL_ID is not configured on relay")
+            dev = self._resolve_device(device_id)
+            session, headers, domain = self._active_session()
+            cookies: dict[str, str] = {}
+            try:
+                for c in session.cookie_jar:
+                    if c.key and c.value:
+                        cookies[str(c.key)] = str(c.value)
+            except Exception:
+                pass
+            if not cookies:
+                raise RuntimeError("No Amazon session cookies available")
+            return {
+                "domain": domain,
+                "locale": self.locale,
+                "skill_id": self.skill_id,
+                "customer_id": str(dev.get("deviceOwnerCustomerId") or self._customer_id),
+                "device_type": str(dev.get("deviceType") or ""),
+                "device_serial": str(dev.get("serialNumber") or ""),
+                "user_agent": BROWSER_UA,
+                "csrf": headers.get("csrf", ""),
+                "cookies": cookies,
+            }
+
     def cluster_member_ids(self, device_id: str) -> list[str]:
         dev = self._devices_by_id.get(device_id)
         if not dev and self._devices:
