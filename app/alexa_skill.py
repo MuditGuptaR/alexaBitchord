@@ -91,6 +91,44 @@ def empty_response() -> dict[str, Any]:
     return {"version": "1.0", "response": {}}
 
 
+def _current_offset_ms(audio_ctx: dict[str, Any], state: PlayerState) -> int:
+    raw = audio_ctx.get("offsetInMilliseconds")
+    if raw is not None:
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return state.effective_offset_ms()
+
+
+def _slot_int(req: dict[str, Any], name: str, default: int = 15, min_val: int = 1, max_val: int = 600) -> int:
+    slots = (req.get("intent") or {}).get("slots") or {}
+    raw = (slots.get(name) or {}).get("value")
+    if raw is None or raw == "":
+        return default
+    try:
+        return max(min_val, min(max_val, int(float(raw))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_duration(ms: int) -> str:
+    total_sec = max(0, int(ms // 1000))
+    mins, secs = divmod(total_sec, 60)
+    parts: list[str] = []
+    if mins:
+        parts.append(f"{mins} minute" if mins == 1 else f"{mins} minutes")
+    if secs or not parts:
+        parts.append(f"{secs} second" if secs == 1 else f"{secs} seconds")
+    return " and ".join(parts)
+
+
+def _describe_track(track: Track) -> str:
+    if track.artist:
+        return f"{track.title} by {track.artist}"
+    return track.title
+
+
 def _play_current(state: PlayerState, public_base_url: str, host_header: str) -> dict[str, Any]:
     track = state.current_track()
     if track is None or track.status != "ready":
@@ -179,7 +217,7 @@ def handle_alexa_payload(
             return _play_current(state, public_base_url, host_header), True
 
         if intent == "AMAZON.PreviousIntent":
-            if state.effective_offset_ms() > 5000 and state.current_track() is not None:
+            if _current_offset_ms(audio_ctx, state) > 5000 and state.current_track() is not None:
                 state.offset_ms = 0
                 state.pending_offset_ms = 0
             else:
@@ -192,35 +230,110 @@ def handle_alexa_payload(
             state.save()
             return _play_current(state, public_base_url, host_header), True
 
-        if intent == "AMAZON.ShuffleOnIntent":
-            state.shuffle = True
-            state.save()
-            return empty_response(), True
-
-        if intent == "AMAZON.ShuffleOffIntent":
-            state.shuffle = False
-            state.save()
-            return empty_response(), True
-
-        if intent == "AMAZON.LoopOnIntent":
-            state.repeat_mode = "all"
-            state.save()
-            return empty_response(), True
-
-        if intent == "AMAZON.LoopOffIntent":
-            state.repeat_mode = "off"
-            state.save()
-            return empty_response(), True
-
-        if intent == "AMAZON.RepeatIntent":
+        if intent in ("AMAZON.StartOverIntent", "AMAZON.RepeatIntent"):
+            if state.current_track() is None:
+                return speech_response("Nothing is playing right now.", end_session=True), False
             state.offset_ms = 0
             state.pending_offset_ms = 0
             state.save()
             return _play_current(state, public_base_url, host_header), True
 
+        if intent in ("RewindIntent", "FastForwardIntent"):
+            track = state.current_track()
+            if track is None or track.status != "ready":
+                return speech_response("Nothing is playing right now.", end_session=True), False
+            delta_s = _slot_int(req, "seconds", default=15)
+            delta_ms = delta_s * 1000
+            cur_ms = _current_offset_ms(audio_ctx, state)
+            new_ms = max(0, cur_ms - delta_ms) if intent == "RewindIntent" else cur_ms + delta_ms
+            if track.duration_ms > 0:
+                new_ms = min(new_ms, max(0, track.duration_ms - 1000))
+            state.offset_ms = new_ms
+            state.pending_offset_ms = new_ms
+            state.save()
+            return _play_current(state, public_base_url, host_header), True
+
+        if intent == "NowPlayingIntent":
+            track = state.current_track()
+            if track is None:
+                return speech_response("Nothing is queued right now.", end_session=True), False
+            return speech_response(f"This is {_describe_track(track)}.", end_session=True), False
+
+        if intent == "UpNextIntent":
+            nxt = state.peek_next_track()
+            if nxt is None or (nxt == state.current_track() and state.repeat_mode != "one"):
+                return speech_response("Nothing else is queued up next.", end_session=True), False
+            return speech_response(f"Up next is {_describe_track(nxt)}.", end_session=True), False
+
+        if intent == "TimeLeftIntent":
+            track = state.current_track()
+            if track is None:
+                return speech_response("Nothing is playing right now.", end_session=True), False
+            pos_ms = _current_offset_ms(audio_ctx, state)
+            if track.duration_ms > 0:
+                left_ms = max(0, track.duration_ms - pos_ms)
+                return (
+                    speech_response(
+                        f"About {_format_duration(left_ms)} left in {track.title}.",
+                        end_session=True,
+                    ),
+                    False,
+                )
+            return (
+                speech_response(
+                    f"You are {_format_duration(pos_ms)} into {track.title}.",
+                    end_session=True,
+                ),
+                False,
+            )
+
+        if intent == "RepeatOneIntent":
+            state.repeat_mode = "one"
+            state.save()
+            return speech_response("Repeating this song.", end_session=True), True
+
+        if intent == "AMAZON.ShuffleOnIntent":
+            state.shuffle = True
+            state.save()
+            return speech_response("Shuffle on.", end_session=True), True
+
+        if intent == "AMAZON.ShuffleOffIntent":
+            state.shuffle = False
+            state.save()
+            return speech_response("Shuffle off.", end_session=True), True
+
+        if intent == "AMAZON.LoopOnIntent":
+            state.repeat_mode = "all"
+            state.save()
+            return speech_response("Repeat on.", end_session=True), True
+
+        if intent == "AMAZON.LoopOffIntent":
+            state.repeat_mode = "off"
+            state.save()
+            return speech_response("Repeat off.", end_session=True), True
+
+        if intent == "AMAZON.HelpIntent":
+            return (
+                speech_response(
+                    "You can say what's playing, what's next, rewind 30 seconds, fast forward 30 seconds, "
+                    "start over, time left, pause, next, previous, shuffle on, or repeat this song.",
+                    end_session=False,
+                ),
+                False,
+            )
+
+        if intent == "AMAZON.FallbackIntent":
+            return (
+                speech_response(
+                    "Sorry, I didn't catch that. Try saying what's playing, rewind 30 seconds, next, or pause.",
+                    end_session=True,
+                ),
+                False,
+            )
+
         return speech_response(
-            "Say play, pause, next, previous, shuffle, or open the web player to control playback.",
-            end_session=False,
+            "Say what's playing, rewind, fast forward, pause, next, previous, or shuffle.",
+            end_session=True,
         ), False
 
     if req_type == "AudioPlayer.PlaybackStarted":

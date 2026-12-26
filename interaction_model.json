@@ -42,6 +42,93 @@
           "samples": []
         },
         {
+          "name": "RewindIntent",
+          "slots": [
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "rewind",
+            "go back",
+            "skip back",
+            "rewind {seconds} seconds",
+            "go back {seconds} seconds",
+            "skip back {seconds} seconds",
+            "back {seconds} seconds",
+            "seek back {seconds} seconds"
+          ]
+        },
+        {
+          "name": "FastForwardIntent",
+          "slots": [
+            {
+              "name": "seconds",
+              "type": "AMAZON.NUMBER"
+            }
+          ],
+          "samples": [
+            "fast forward",
+            "skip forward",
+            "skip ahead",
+            "fast forward {seconds} seconds",
+            "skip forward {seconds} seconds",
+            "skip ahead {seconds} seconds",
+            "jump ahead {seconds} seconds",
+            "seek forward {seconds} seconds"
+          ]
+        },
+        {
+          "name": "NowPlayingIntent",
+          "samples": [
+            "what song is this",
+            "what is playing",
+            "what's playing",
+            "what song is playing",
+            "song name",
+            "track name",
+            "who sings this",
+            "who is the artist",
+            "tell me the song name",
+            "current song"
+          ]
+        },
+        {
+          "name": "UpNextIntent",
+          "samples": [
+            "what is next",
+            "what's next",
+            "next song name",
+            "what plays next",
+            "up next",
+            "which song is next"
+          ]
+        },
+        {
+          "name": "TimeLeftIntent",
+          "samples": [
+            "how much time is left",
+            "time left",
+            "time remaining",
+            "how long is left",
+            "how long is this song"
+          ]
+        },
+        {
+          "name": "RepeatOneIntent",
+          "samples": [
+            "repeat this song",
+            "loop this song",
+            "repeat one",
+            "loop this track"
+          ]
+        },
+        {
+          "name": "AMAZON.StartOverIntent",
+          "samples": []
+        },
+        {
           "name": "AMAZON.RepeatIntent",
           "samples": []
         },

@@ -356,6 +356,92 @@ class TestStateAndAlexaRouting(unittest.TestCase):
         )
         self.assertEqual(self.state.current_track().id, "t1")
 
+    def test_voice_rewind_ff_song_info_up_next_and_repeat_one(self) -> None:
+        t1 = _make_ready_track(self.store, "t1", 64, time.time())
+        t1.title = "Track One"
+        t1.artist = "Singer A"
+        t2 = _make_ready_track(self.store, "t2", 64, time.time())
+        t2.title = "Track Two"
+        t2.artist = "Singer B"
+        self.state.add_track(t1)
+        self.state.add_track(t2)
+        self.state.current_index = 0
+
+        # Rewind 30s from 45s -> 15s
+        resp, _ = handle_alexa_payload(
+            {
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 45000}},
+                "request": {
+                    "type": "IntentRequest",
+                    "intent": {"name": "RewindIntent", "slots": {"seconds": {"value": "30"}}},
+                },
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 15000)
+
+        # Fast-forward default 15s from 10s -> 25s
+        resp, _ = handle_alexa_payload(
+            {
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 10000}},
+                "request": {"type": "IntentRequest", "intent": {"name": "FastForwardIntent"}},
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 25000)
+
+        # StartOverIntent restarts at 0
+        resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "AMAZON.StartOverIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertEqual(resp["response"]["directives"][0]["audioItem"]["stream"]["offsetInMilliseconds"], 0)
+
+        # NowPlayingIntent / UpNextIntent / TimeLeftIntent / RepeatOneIntent
+        np_resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "NowPlayingIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("Track One by Singer A", np_resp["response"]["outputSpeech"]["text"])
+        self.assertNotIn("directives", np_resp["response"])
+
+        up_resp, _ = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "UpNextIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("Track Two by Singer B", up_resp["response"]["outputSpeech"]["text"])
+
+        tl_resp, _ = handle_alexa_payload(
+            {
+                "context": {"AudioPlayer": {"offsetInMilliseconds": 60000}},
+                "request": {"type": "IntentRequest", "intent": {"name": "TimeLeftIntent"}},
+            },
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertIn("2 minutes left", tl_resp["response"]["outputSpeech"]["text"])
+
+        rep_resp, changed = handle_alexa_payload(
+            {"request": {"type": "IntentRequest", "intent": {"name": "RepeatOneIntent"}}},
+            state=self.state,
+            public_base_url="https://example.test",
+            host_header="example.test",
+        )
+        self.assertTrue(changed)
+        self.assertEqual(self.state.repeat_mode, "one")
+        self.assertIn("Repeating", rep_resp["response"]["outputSpeech"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
