@@ -30,5 +30,5 @@ Play audio from **BitChord** ([`kushagrasinghx/BitChord`](https://github.com/kus
 
 ## Next Steps
 1. User updates Alexa Console skill name/invocation to **`truffle shark`**, pastes updated `interaction_model.json`, rotates `ALEXA_WEBHOOK_TOKEN`, sets `SKILL_INVOCATION=truffle shark` in Coolify, and redeploys.
-2. **v2:** Fork [`kushagrasinghx/BitChord`](https://github.com/kushagrasinghx/BitChord) (GPL-3.0, `:app`) and add an Echo Stereo `RemoteSpeaker` client talking to the documented `/api/*` + `/api/ws` endpoints.
+2. **v2:** Fork [`MuditGuptaR/BitChord`](https://github.com/MuditGuptaR/BitChord) (from [`TeamBitChord/BitChord`](https://github.com/TeamBitChord/BitChord) `v1.12`, GPL-3.0, `:app`) — Echo Stereo `RemoteSpeaker` integration pushed on branch **`echo-stereo`** (`ddc8ac6`). GitHub Actions workflow `.github/workflows/echo-apk.yml` builds the side-by-side `BitChord Dev` APK (`:app:assembleDevDebug`).
 3. *(Optional hardening later:)* move `alexa.truffleshark.com` to DNS-only grey cloud + Caddy so Cloudflare Bot Fight Mode can be turned back on for `truffleshark.com`.

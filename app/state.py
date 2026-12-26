@@ -52,9 +52,12 @@ class PlayerState:
                 t = Track.from_persist(item)
             except (KeyError, TypeError, ValueError):
                 continue
-            if t.status != "ready" or not t.stored_file:
+            if t.status != "ready":
                 continue
-            if not self.media_store.file_path(t).is_file():
+            if t.mode != "proxy" and (not t.stored_file or not self.media_store.file_path(t).is_file()):
+                continue
+            # Proxy URLs are short-lived; skip restoring stale remote URLs on restart
+            if t.mode == "proxy":
                 continue
             self.tracks[t.id] = t
         self.queue = [tid for tid in raw.get("queue", []) if tid in self.tracks]
@@ -202,7 +205,7 @@ class PlayerState:
         if nxt:
             protected.add(nxt.id)
         for t in self.tracks.values():
-            if t.status in ("uploading", "transcoding"):
+            if t.status in ("uploading", "streaming", "transcoding") or not t.stream_done:
                 protected.add(t.id)
         return protected
 

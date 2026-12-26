@@ -73,7 +73,7 @@ def load_settings() -> Settings:
         alexa_locale=os.environ.get("ALEXA_LOCALE", "en-IN").strip() or "en-IN",
         skill_invocation=os.environ.get("SKILL_INVOCATION", "truffle shark").strip() or "truffle shark",
         default_device_name=os.environ.get("DEFAULT_DEVICE_NAME", "").strip(),
-        transcode_bitrate=os.environ.get("TRANSCODE_BITRATE", "256k").strip() or "256k",
+        transcode_bitrate=os.environ.get("TRANSCODE_BITRATE", "192k").strip() or "192k",
         transcode_sample_rate=_env_int("TRANSCODE_SAMPLE_RATE", 44100),
         pause_text_command=os.environ.get("PAUSE_TEXT_COMMAND", "pause").strip() or "pause",
     )

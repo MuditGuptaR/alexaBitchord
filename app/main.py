@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from fastapi import (
     Depends,
@@ -29,15 +31,55 @@ from pydantic import BaseModel
 from .alexa_bridge import AlexaBridge
 from .alexa_skill import handle_alexa_payload
 from .config import Settings, load_settings
-from .media_store import MediaStore, parse_byte_range
+from .media_store import (
+    PROXY_SAFE_MIMES,
+    MediaStore,
+    Track,
+    ext_for_mime,
+    is_public_http_url,
+    parse_byte_range,
+    parse_content_range_total,
+)
 from .state import PlayerState
 from .verifier import AlexaRequestVerifier, AlexaVerificationError
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+PROGRESSIVE_WAIT_SECONDS = 20.0
+SAFE_PROXY_FORWARD_HEADERS = {"user-agent", "referer", "origin", "accept-language"}
 
 
 def _secret_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _filter_proxy_headers(raw: dict[str, str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for k, v in raw.items():
+        if k.lower() in SAFE_PROXY_FORWARD_HEADERS and v:
+            out[k] = str(v)
+    return out
+
+
+class ProxyUrlBody(BaseModel):
+    url: str
+    headers: dict[str, str] = {}
+    title: str = ""
+    artist: str = ""
+    duration_ms: int = 0
+    mime_type: str = "audio/mp4"
+    source: str = "bitchord"
+
+
+class StreamStartBody(BaseModel):
+    filename: str = "track.m4a"
+    mime_type: str = "audio/mp4"
+    title: str = ""
+    artist: str = ""
+    total_bytes: int = 0
+    duration_ms: int = 0
+    source: str = "bitchord"
 
 
 class ControlSeekBody(BaseModel):
@@ -193,16 +235,99 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(content=json.dumps(resp_obj), media_type="application/json")
 
     # --- Range-capable audio streaming endpoint for Echo devices ---
+    async def _stream_proxy_track(track: Track, request: Request) -> Response:
+        import aiohttp
+
+        range_header = request.headers.get("range")
+        req_headers = dict(track.remote_headers)
+        if range_header:
+            req_headers["Range"] = range_header
+
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(connect=8, sock_read=30))
+        resp: aiohttp.ClientResponse | None = None
+        try:
+            url = track.remote_url
+            for _ in range(4):
+                if not await asyncio.to_thread(is_public_http_url, url, resolve_dns=True):
+                    raise HTTPException(status_code=502, detail="Blocked non-public redirect URL")
+                cand = await session.get(url, headers=req_headers, allow_redirects=False)
+                if cand.status in (301, 302, 303, 307, 308):
+                    loc = cand.headers.get("Location", "")
+                    await cand.release()
+                    if not loc:
+                        raise HTTPException(status_code=502, detail="Invalid upstream redirect")
+                    url = urljoin(url, loc)
+                    continue
+                resp = cand
+                break
+
+            if resp is None or resp.status not in (200, 206, 416):
+                code = resp.status if resp is not None else 502
+                if resp is not None:
+                    await resp.release()
+                await session.close()
+                raise HTTPException(status_code=502, detail=f"Upstream returned HTTP {code}")
+
+            out_headers = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                "Content-Type": track.mime_type,
+            }
+            for h in ("Content-Range", "Content-Length"):
+                val = resp.headers.get(h)
+                if val:
+                    out_headers[h] = val
+
+            status_code = resp.status
+            if request.method == "HEAD" or status_code == 416:
+                await resp.release()
+                await session.close()
+                return Response(status_code=status_code, headers=out_headers)
+
+            active_resp = resp
+
+            async def iter_proxy():
+                try:
+                    async for chunk in active_resp.content.iter_chunked(65536):
+                        if chunk:
+                            yield chunk
+                finally:
+                    await active_resp.release()
+                    await session.close()
+
+            return StreamingResponse(
+                iter_proxy(),
+                status_code=status_code,
+                media_type=track.mime_type,
+                headers=out_headers,
+            )
+        except HTTPException:
+            if resp is not None:
+                await resp.release()
+            await session.close()
+            raise
+        except Exception as exc:
+            if resp is not None:
+                await resp.release()
+            await session.close()
+            raise HTTPException(status_code=502, detail=f"Proxy error: {exc}") from exc
+
     @app.api_route("/stream/{stream_token}/{filename}", methods=["GET", "HEAD"])
     async def stream_audio(stream_token: str, filename: str, request: Request) -> Response:
         track = state.get_track_by_stream_token(stream_token)
         if track is None or track.status != "ready":
             raise HTTPException(status_code=404, detail="track not found")
+
+        if track.mode == "proxy":
+            return await _stream_proxy_track(track, request)
+
         path = media_store.file_path(track)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="audio file missing")
 
-        file_size = path.stat().st_size
+        actual_size = path.stat().st_size
+        growing = track.mode == "progressive" and not track.stream_done
+        advertised_size = max(track.expected_bytes, actual_size) if growing else actual_size
         range_header = request.headers.get("range")
         headers = {
             "Accept-Ranges": "bytes",
@@ -210,37 +335,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Type": track.mime_type,
         }
 
-        if range_header:
-            parsed = parse_byte_range(range_header, file_size)
+        if range_header and advertised_size > 0:
+            parsed = parse_byte_range(range_header, advertised_size)
             if parsed is None:
                 return Response(
                     status_code=416,
-                    headers={"Content-Range": f"bytes */{file_size}", "Content-Length": "0"},
+                    headers={"Content-Range": f"bytes */{advertised_size}", "Content-Length": "0"},
                 )
             start, end = parsed
             length = end - start + 1
-            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+            headers["Content-Range"] = f"bytes {start}-{end}/{advertised_size}"
             headers["Content-Length"] = str(length)
             status_code = 206
+        elif not growing or track.expected_bytes > 0:
+            start = 0
+            length = advertised_size
+            headers["Content-Length"] = str(length)
+            status_code = 200
         else:
             start = 0
-            length = file_size
-            headers["Content-Length"] = str(length)
+            length = -1
             status_code = 200
 
         if request.method == "HEAD":
             return Response(status_code=status_code, headers=headers)
 
-        def iter_file():
+        async def iter_file():
+            pos = start
             remaining = length
+            waited = 0.0
             with path.open("rb") as fh:
-                fh.seek(start)
-                while remaining > 0:
-                    chunk = fh.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
+                while remaining != 0:
+                    fh.seek(pos)
+                    want = 65536 if remaining < 0 else min(65536, remaining)
+                    chunk = fh.read(want)
+                    if chunk:
+                        waited = 0.0
+                        pos += len(chunk)
+                        if remaining > 0:
+                            remaining -= len(chunk)
+                        yield chunk
+                        continue
+                    if not track.stream_done and waited < PROGRESSIVE_WAIT_SECONDS:
+                        await asyncio.sleep(0.05)
+                        waited += 0.05
+                        continue
+                    break
 
         return StreamingResponse(
             iter_file(),
@@ -249,10 +389,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers=headers,
         )
 
-    # --- Authenticated API (used by web player and future BitChord Android fork) ---
+    # --- Authenticated API (used by web player and BitChord Android fork) ---
     @app.get("/api/state", dependencies=[Depends(require_api_token)])
     async def api_state() -> dict[str, Any]:
         return state.snapshot(alexa_status=bridge.status())
+
+    @app.post("/api/tracks/url", dependencies=[Depends(require_api_token)])
+    async def api_register_proxy_url(body: ProxyUrlBody) -> dict[str, Any]:
+        clean_mime = body.mime_type.lower().split(";", 1)[0].strip()
+        if clean_mime not in PROXY_SAFE_MIMES and ext_for_mime(clean_mime, body.url) not in (".mp3", ".m4a", ".aac", ".mp4"):
+            return {"mode": "upload_required", "reason": f"mime requires transcode ({clean_mime})"}
+        if not await asyncio.to_thread(is_public_http_url, body.url, resolve_dns=True):
+            return {"mode": "upload_required", "reason": "non-public url"}
+
+        import aiohttp
+
+        fwd_headers = _filter_proxy_headers(body.headers)
+        probe_headers = {**fwd_headers, "Range": "bytes=0-65535"}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+                url = body.url
+                for _ in range(4):
+                    if not await asyncio.to_thread(is_public_http_url, url, resolve_dns=True):
+                        return {"mode": "upload_required", "reason": "redirect blocked"}
+                    async with session.get(url, headers=probe_headers, allow_redirects=False) as resp:
+                        if resp.status in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("Location", "")
+                            if not loc:
+                                return {"mode": "upload_required", "reason": "bad redirect"}
+                            url = urljoin(url, loc)
+                            continue
+                        if resp.status not in (200, 206):
+                            return {"mode": "upload_required", "reason": f"origin HTTP {resp.status}"}
+                        resp_mime = resp.headers.get("Content-Type", clean_mime).lower().split(";", 1)[0].strip()
+                        if resp_mime and resp_mime not in PROXY_SAFE_MIMES and resp_mime != "application/octet-stream":
+                            return {"mode": "upload_required", "reason": f"origin content-type {resp_mime}"}
+                        total = parse_content_range_total(resp.headers.get("Content-Range"))
+                        if total <= 0 and resp.status == 200:
+                            try:
+                                total = int(resp.headers.get("Content-Length", "0"))
+                            except ValueError:
+                                total = 0
+                        # Confirm origin actually serves bytes
+                        first = await resp.content.read(16)
+                        if not first:
+                            return {"mode": "upload_required", "reason": "empty origin body"}
+                        track = media_store.new_proxy_track(
+                            remote_url=url,
+                            remote_headers=fwd_headers,
+                            mime_type=resp_mime if resp_mime in PROXY_SAFE_MIMES else clean_mime,
+                            total_bytes=total,
+                            title=body.title,
+                            artist=body.artist,
+                            duration_ms=body.duration_ms,
+                            source=body.source or "bitchord",
+                        )
+                        state.add_track(track, enqueue=True)
+                        await broadcast_all()
+                        return {"mode": "proxy", "track": track.public_dict(), "total_bytes": total}
+        except Exception as exc:
+            return {"mode": "upload_required", "reason": f"probe failed: {exc}"}
+        return {"mode": "upload_required", "reason": "too many redirects"}
+
+    @app.post("/api/tracks/stream/start", dependencies=[Depends(require_api_token)])
+    async def api_stream_start(body: StreamStartBody) -> dict[str, Any]:
+        try:
+            track = media_store.new_progressive_track(
+                original_filename=body.filename,
+                mime_type=body.mime_type,
+                total_bytes=body.total_bytes,
+                title=body.title,
+                artist=body.artist,
+                duration_ms=body.duration_ms,
+                source=body.source or "bitchord",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        state.add_track(track, enqueue=True)
+        await broadcast_all()
+        return {"track": track.public_dict()}
+
+    @app.put("/api/tracks/stream/{track_id}/chunk", dependencies=[Depends(require_api_token)])
+    async def api_stream_chunk(
+        track_id: str,
+        request: Request,
+        offset: int = Query(default=0),
+    ) -> dict[str, Any]:
+        track = state.tracks.get(track_id)
+        if track is None or track.mode != "progressive":
+            raise HTTPException(status_code=404, detail="streaming track not found")
+        data = await request.body()
+        if offset + len(data) > cfg.max_upload_bytes:
+            raise HTTPException(status_code=413, detail="stream exceeds upload limit")
+        became_ready = media_store.write_chunk(track, offset, data)
+        if became_ready:
+            state.save()
+            await broadcast_all()
+        return {
+            "ok": True,
+            "bytes_written": track.bytes_written,
+            "status": track.status,
+            "became_ready": became_ready,
+        }
+
+    @app.post("/api/tracks/stream/{track_id}/finish", dependencies=[Depends(require_api_token)])
+    async def api_stream_finish(track_id: str) -> dict[str, Any]:
+        track = state.tracks.get(track_id)
+        if track is None or track.mode != "progressive":
+            raise HTTPException(status_code=404, detail="streaming track not found")
+        media_store.finish_progressive(track)
+        state.enforce_cache_limit()
+        state.save()
+        await broadcast_all()
+        return {"ok": True, "track": track.public_dict()}
 
     @app.post("/api/tracks", dependencies=[Depends(require_api_token)])
     async def api_upload_track(

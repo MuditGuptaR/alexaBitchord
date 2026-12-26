@@ -1,18 +1,21 @@
-"""Upload storage, ffprobe inspection, background ffmpeg transcoding, and LRU cache."""
+"""Upload storage, proxy/progressive tracks, ffprobe, ffmpeg transcoding, and LRU cache."""
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 PASS_THROUGH_CODECS = {"mp3", "aac"}
 PASS_THROUGH_EXTS = {
@@ -21,9 +24,7 @@ PASS_THROUGH_EXTS = {
     ".mp4": "audio/mp4",
     ".aac": "audio/aac",
 }
-CONTENT_TYPES = {
-    **PASS_THROUGH_EXTS,
-}
+CONTENT_TYPES = {**PASS_THROUGH_EXTS}
 ALLOWED_UPLOAD_EXTS = {
     ".mp3",
     ".m4a",
@@ -36,8 +37,18 @@ ALLOWED_UPLOAD_EXTS = {
     ".wav",
     ".mka",
 }
+PROXY_SAFE_MIMES = {
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/aacp",
+}
+PROGRESSIVE_READY_BYTES = 512 * 1024  # 512 KB (~15-30s of M4A/MP3)
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+CONTENT_RANGE_TOTAL_RE = re.compile(r"^bytes\s+\d+-\d+/(\d+)$", re.IGNORECASE)
 
 
 def parse_byte_range(header: str, file_size: int) -> tuple[int, int] | None:
@@ -59,15 +70,67 @@ def parse_byte_range(header: str, file_size: int) -> tuple[int, int] | None:
     return start, min(end, file_size - 1)
 
 
+def parse_content_range_total(header: str | None) -> int:
+    if not header:
+        return 0
+    m = CONTENT_RANGE_TOTAL_RE.match(header.strip())
+    return int(m.group(1)) if m else 0
+
+
+def is_public_http_url(raw_url: str, *, resolve_dns: bool = False) -> bool:
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().strip("[]")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    if not resolve_dns:
+        return True
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def sanitize_filename(raw: str, fallback: str = "track") -> str:
     stem = Path(raw).stem
     clean = SAFE_NAME_RE.sub("-", stem).strip("-.")
-    return (clean[:64] or fallback)
+    return clean[:64] or fallback
 
 
 def title_from_filename(raw: str) -> str:
     stem = Path(raw).stem.replace("_", " ").replace("-", " ")
     return " ".join(stem.split())[:120] or "Untitled Track"
+
+
+def ext_for_mime(mime: str, fallback_name: str = "") -> str:
+    m = mime.lower().split(";", 1)[0].strip()
+    mapping = {
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/mp4": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/aac": ".m4a",
+        "audio/aacp": ".m4a",
+    }
+    if m in mapping:
+        return mapping[m]
+    ext = Path(fallback_name.split("?", 1)[0]).suffix.lower()
+    return ext if ext in PASS_THROUGH_EXTS else ".m4a"
 
 
 @dataclass
@@ -81,14 +144,21 @@ class Track:
     mime_type: str
     size_bytes: int = 0
     duration_ms: int = 0
-    status: str = "uploading"  # uploading | transcoding | ready | error
+    status: str = "uploading"  # uploading | streaming | transcoding | ready | error
     error: str = ""
     codec: str = ""
     source: str = "upload"
+    mode: str = "file"  # file | proxy | progressive
+    remote_url: str = ""
+    remote_headers: dict[str, str] = field(default_factory=dict)
+    expected_bytes: int = 0
+    bytes_written: int = 0
+    stream_done: bool = True
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
 
     def public_dict(self) -> dict[str, Any]:
+        # Intentionally omit remote_url, remote_headers, and stream_token from public state
         return {
             "id": self.id,
             "title": self.title,
@@ -101,6 +171,8 @@ class Track:
             "error": self.error,
             "codec": self.codec,
             "source": self.source,
+            "mode": self.mode,
+            "stream_done": self.stream_done,
             "created_at": self.created_at,
             "last_used_at": self.last_used_at,
         }
@@ -110,6 +182,12 @@ class Track:
 
     @classmethod
     def from_persist(cls, data: dict[str, Any]) -> Track:
+        raw_headers = data.get("remote_headers")
+        headers = (
+            {str(k): str(v) for k, v in raw_headers.items()}
+            if isinstance(raw_headers, dict)
+            else {}
+        )
         return cls(
             id=str(data["id"]),
             title=str(data.get("title", "Untitled Track")),
@@ -124,6 +202,12 @@ class Track:
             error=str(data.get("error", "")),
             codec=str(data.get("codec", "")),
             source=str(data.get("source", "upload")),
+            mode=str(data.get("mode", "file")),
+            remote_url=str(data.get("remote_url", "")),
+            remote_headers=headers,
+            expected_bytes=int(data.get("expected_bytes", 0)),
+            bytes_written=int(data.get("bytes_written", 0)),
+            stream_done=bool(data.get("stream_done", True)),
             created_at=float(data.get("created_at", time.time())),
             last_used_at=float(data.get("last_used_at", time.time())),
         )
@@ -136,7 +220,7 @@ class MediaStore:
         cache_dir: Path,
         tmp_dir: Path,
         cache_max_bytes: int,
-        transcode_bitrate: str = "256k",
+        transcode_bitrate: str = "192k",
         transcode_sample_rate: int = 44100,
     ) -> None:
         self.cache_dir = cache_dir
@@ -183,8 +267,115 @@ class MediaStore:
             mime_type=CONTENT_TYPES.get(ext, "audio/mpeg"),
             status="uploading",
             source=source,
+            mode="file",
         )
         return track, tmp_path
+
+    def new_proxy_track(
+        self,
+        *,
+        remote_url: str,
+        remote_headers: dict[str, str],
+        mime_type: str,
+        total_bytes: int,
+        title: str = "",
+        artist: str = "",
+        duration_ms: int = 0,
+        source: str = "bitchord",
+    ) -> Track:
+        track_id = uuid.uuid4().hex[:12]
+        clean_mime = mime_type.split(";", 1)[0].strip().lower() or "audio/mp4"
+        ext = ext_for_mime(clean_mime, remote_url)
+        safe_stem = sanitize_filename(title or track_id, track_id)
+        return Track(
+            id=track_id,
+            title=title.strip() or "Track",
+            artist=artist.strip(),
+            filename=f"{safe_stem}{ext}",
+            stored_file="",
+            stream_token=secrets.token_urlsafe(16),
+            mime_type=PASS_THROUGH_EXTS.get(ext, clean_mime),
+            size_bytes=max(0, total_bytes),
+            expected_bytes=max(0, total_bytes),
+            duration_ms=max(0, duration_ms),
+            status="ready",
+            codec="mp3" if ext == ".mp3" else "aac",
+            source=source,
+            mode="proxy",
+            remote_url=remote_url,
+            remote_headers=dict(remote_headers),
+            stream_done=True,
+        )
+
+    def new_progressive_track(
+        self,
+        *,
+        original_filename: str,
+        mime_type: str,
+        total_bytes: int = 0,
+        title: str = "",
+        artist: str = "",
+        duration_ms: int = 0,
+        source: str = "bitchord",
+    ) -> Track:
+        ext = ext_for_mime(mime_type, original_filename)
+        if ext not in PASS_THROUGH_EXTS:
+            raise ValueError(f"Progressive streaming requires MP3/M4A/AAC, got {ext}")
+        track_id = uuid.uuid4().hex[:12]
+        safe_stem = sanitize_filename(original_filename or title, track_id)
+        stored = f"{track_id}{ext}"
+        (self.cache_dir / stored).write_bytes(b"")
+        return Track(
+            id=track_id,
+            title=title.strip() or title_from_filename(original_filename),
+            artist=artist.strip(),
+            filename=f"{safe_stem}{ext}",
+            stored_file=stored,
+            stream_token=secrets.token_urlsafe(16),
+            mime_type=PASS_THROUGH_EXTS[ext],
+            size_bytes=max(0, total_bytes),
+            expected_bytes=max(0, total_bytes),
+            bytes_written=0,
+            duration_ms=max(0, duration_ms),
+            status="streaming",
+            codec="mp3" if ext == ".mp3" else "aac",
+            source=source,
+            mode="progressive",
+            stream_done=False,
+        )
+
+    def write_chunk(self, track: Track, offset: int, data: bytes) -> bool:
+        """Write chunk at byte offset. Returns True if track transitioned to 'ready'."""
+        if track.mode != "progressive" or not track.stored_file:
+            raise ValueError("Track is not a progressive upload")
+        if offset < 0:
+            raise ValueError("Negative offset")
+        path = self.file_path(track)
+        mode = "r+b" if path.exists() else "wb"
+        with path.open(mode) as fh:
+            fh.seek(offset)
+            fh.write(data)
+        end_pos = offset + len(data)
+        if end_pos > track.bytes_written:
+            track.bytes_written = end_pos
+        track.last_used_at = time.time()
+        became_ready = False
+        if track.status != "ready" and track.bytes_written >= PROGRESSIVE_READY_BYTES:
+            track.status = "ready"
+            became_ready = True
+        return became_ready
+
+    def finish_progressive(self, track: Track) -> None:
+        if track.mode != "progressive" or not track.stored_file:
+            return
+        path = self.file_path(track)
+        actual = path.stat().st_size if path.is_file() else track.bytes_written
+        track.size_bytes = actual
+        track.expected_bytes = actual
+        track.bytes_written = actual
+        track.stream_done = True
+        track.status = "ready"
+        track.last_used_at = time.time()
 
     def cache_usage_bytes(self) -> int:
         total = 0
@@ -217,7 +408,6 @@ class MediaStore:
         task.add_done_callback(self._tasks.discard)
 
     async def probe(self, path: Path) -> tuple[str, int]:
-        """Return (codec_name, duration_ms) via ffprobe if installed."""
         if shutil.which("ffprobe") is None:
             return "", 0
         proc = await asyncio.create_subprocess_exec(
@@ -275,6 +465,8 @@ class MediaStore:
                 track.filename = f"{sanitize_filename(track.filename, track.id)}{ext}"
                 track.mime_type = PASS_THROUGH_EXTS[ext]
                 track.size_bytes = dst_path.stat().st_size
+                track.expected_bytes = track.size_bytes
+                track.stream_done = True
                 track.status = "ready"
                 track.last_used_at = time.time()
                 await on_update()
@@ -305,6 +497,8 @@ class MediaStore:
                 "libmp3lame",
                 "-b:a",
                 self.transcode_bitrate,
+                "-compression_level",
+                "7",
                 "-ar",
                 str(self.transcode_sample_rate),
                 "-ac",
@@ -319,13 +513,14 @@ class MediaStore:
                 raise RuntimeError(err[:300])
 
             os.replace(partial_path, dst_path)
-            out_codec, out_duration_ms = await self.probe(dst_path)
             track.stored_file = dst_name
             track.filename = f"{sanitize_filename(track.filename, track.id)}.mp3"
             track.mime_type = "audio/mpeg"
-            track.codec = out_codec or "mp3"
-            track.duration_ms = out_duration_ms or duration_ms
+            track.codec = "mp3"
+            track.duration_ms = duration_ms
             track.size_bytes = dst_path.stat().st_size
+            track.expected_bytes = track.size_bytes
+            track.stream_done = True
             track.status = "ready"
             track.last_used_at = time.time()
             await on_update()
@@ -351,7 +546,7 @@ class MediaStore:
         tracks: dict[str, Track],
         protected_ids: set[str],
     ) -> list[str]:
-        """Evict oldest unprotected ready tracks until cache fits cache_max_bytes."""
+        """Evict oldest unprotected disk-backed ready tracks until cache fits cache_max_bytes."""
         total = self.cache_usage_bytes()
         if total <= self.cache_max_bytes:
             return []
@@ -359,7 +554,11 @@ class MediaStore:
         candidates = [
             t
             for t in tracks.values()
-            if t.status == "ready" and t.id not in protected_ids and t.stored_file
+            if t.mode != "proxy"
+            and t.status == "ready"
+            and t.stream_done
+            and t.id not in protected_ids
+            and t.stored_file
         ]
         candidates.sort(key=lambda t: t.last_used_at)
 

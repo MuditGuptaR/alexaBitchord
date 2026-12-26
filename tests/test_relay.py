@@ -15,7 +15,13 @@ if str(ROOT) not in sys.path:
 
 from app.alexa_bridge import diagnose_cookie_keys, parse_imported_auth
 from app.alexa_skill import handle_alexa_payload
-from app.media_store import MediaStore, Track, parse_byte_range
+from app.media_store import (
+    PROGRESSIVE_READY_BYTES,
+    MediaStore,
+    Track,
+    parse_byte_range,
+    parse_content_range_total,
+)
 from app.state import PlayerState
 from datetime import datetime, timedelta, timezone
 from app.verifier import (
@@ -55,6 +61,23 @@ class TestRangeAndAuthParsing(unittest.TestCase):
         self.assertIsNone(parse_byte_range("bytes=1000-", 1000))
         self.assertIsNone(parse_byte_range("bytes=50-10", 1000))
         self.assertIsNone(parse_byte_range("bytes=-", 1000))
+        self.assertEqual(parse_content_range_total("bytes 0-65535/2841234"), 2841234)
+        self.assertEqual(parse_content_range_total("bytes */123"), 0)
+        self.assertEqual(parse_content_range_total(None), 0)
+
+    def test_public_url_ssrf_guard(self) -> None:
+        from app.media_store import is_public_http_url
+
+        self.assertTrue(is_public_http_url("https://rr1---sn.googlevideo.com/videoplayback"))
+        for bad in (
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080/health",
+            "http://localhost/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/audio.mp3",
+            "http://192.168.1.1/x.mp3",
+        ):
+            self.assertFalse(is_public_http_url(bad), bad)
 
     def test_parse_imported_auth_formats(self) -> None:
         self.assertEqual(
@@ -161,6 +184,39 @@ class TestStateAndAlexaRouting(unittest.TestCase):
         self.assertIn("t1", self.state.tracks)
         self.assertIn("t2", self.state.tracks)
         self.assertTrue(self.store.cache_usage_bytes() <= 300)
+
+    def test_proxy_and_progressive_tracks(self) -> None:
+        proxy = self.store.new_proxy_track(
+            remote_url="https://example.com/song.m4a",
+            remote_headers={"User-Agent": "SecretUA"},
+            mime_type="audio/mp4",
+            total_bytes=2_000_000,
+            title="Proxy Song",
+        )
+        pub = proxy.public_dict()
+        self.assertNotIn("remote_url", pub)
+        self.assertNotIn("remote_headers", pub)
+        self.assertNotIn("stream_token", pub)
+        self.assertEqual(pub["mode"], "proxy")
+        self.assertEqual(pub["status"], "ready")
+        self.state.add_track(proxy)
+        self.assertNotIn(proxy.id, self.state.enforce_cache_limit())
+
+        prog = self.store.new_progressive_track(
+            original_filename="fast.m4a",
+            mime_type="audio/mp4",
+            total_bytes=PROGRESSIVE_READY_BYTES + 1000,
+            title="Fast Song",
+        )
+        self.assertEqual(prog.status, "streaming")
+        self.assertFalse(self.store.write_chunk(prog, 0, b"a" * 1024))
+        self.assertEqual(prog.status, "streaming")
+        self.assertTrue(self.store.write_chunk(prog, 1024, b"b" * PROGRESSIVE_READY_BYTES))
+        self.assertEqual(prog.status, "ready")
+        self.assertFalse(prog.stream_done)
+        self.store.finish_progressive(prog)
+        self.assertTrue(prog.stream_done)
+        self.assertEqual(prog.size_bytes, 1024 + PROGRESSIVE_READY_BYTES)
 
     def test_queue_move_preserves_current_track(self) -> None:
         for tid in ("a", "b", "c"):
