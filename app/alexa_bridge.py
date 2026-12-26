@@ -601,11 +601,16 @@ class AlexaBridge:
                 raise RuntimeError(self._last_error)
             if resp.status == 429:
                 retry_after = resp.headers.get("Retry-After", "")
+                text = await resp.text()
                 try:
                     cooldown = min(120.0, max(15.0, float(retry_after)))
                 except ValueError:
                     cooldown = 15.0
                 self._behavior_cooldown_until = time.monotonic() + cooldown
+                print(
+                    f"[alexa] 429 on {op_type} retry_after={retry_after!r} "
+                    f"cooldown={int(cooldown)}s body={text[:160]!r}"
+                )
                 raise RuntimeError(
                     f"Alexa API 429: Rate exceeded (pausing triggers {int(cooldown)}s). "
                     f"Start once by voice: 'Alexa, open {self.skill_invocation}'."

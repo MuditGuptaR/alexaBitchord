@@ -676,6 +676,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Optimistic UI update so controls feel instant while Alexa fetches/buffers (~1-3s)
         await broadcast_all()
         triggered = await bridge.trigger_play(state.target_device_id)
+        err = "" if triggered else bridge.status()["last_error"]
+        print(f"[alexa] trigger_play track={track_id} offset_ms={offset_ms} ok={triggered} err={err!r}")
         if not triggered:
             state.is_playing = False
             state.started_at = None
