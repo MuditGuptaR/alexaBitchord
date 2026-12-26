@@ -114,6 +114,7 @@ class AlexaBridge:
         self._last_checked: float = 0.0
         self._last_behavior_ts: float = 0.0
         self._behavior_cooldown_until: float = 0.0
+        self.last_np_fanned_out: bool = False
         self._lock = asyncio.Lock()
 
     def status(self) -> dict[str, Any]:
@@ -473,37 +474,77 @@ class AlexaBridge:
         self._devices = parsed
         self._devices_by_id = by_id
 
+    async def _post_np_command_single(
+        self,
+        dev: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> tuple[bool, int]:
+        serial = str(dev.get("serialNumber") or "")
+        dtype = str(dev.get("deviceType") or "")
+        if not serial or not dtype:
+            return False, 0
+        session, headers, domain = self._active_session()
+        headers["Content-Type"] = "application/json; charset=UTF-8"
+        url = (
+            f"https://alexa.{domain}/api/np/command"
+            f"?deviceSerialNumber={serial}&deviceType={dtype}"
+        )
+        async with session.post(url, json=payload, headers=headers) as resp:
+            if resp.status in (401, 403):
+                self._connected = False
+                self._last_error = f"Alexa returned {resp.status}; session likely expired."
+                return False, resp.status
+            if resp.status == 429:
+                self._last_error = "Alexa API 429: Rate exceeded. Wait 15-60s and retry."
+                return False, resp.status
+            if resp.status >= 400:
+                text = await resp.text()
+                self._last_error = f"Alexa np/command {resp.status}: {text[:160]}"
+                return False, resp.status
+            self._last_error = ""
+            return True, resp.status
+
     async def _post_np_command(self, device_id: str, payload: dict[str, Any]) -> bool:
         """Send low-overhead media/volume command via /api/np/command (avoids behaviors 429)."""
         async with self._lock:
+            self.last_np_fanned_out = False
             if not self._connected:
                 return False
             try:
                 dev = self._resolve_device(device_id)
-                serial = str(dev.get("serialNumber") or "")
-                dtype = str(dev.get("deviceType") or "")
-                if not serial or not dtype:
-                    return False
-                session, headers, domain = self._active_session()
-                headers["Content-Type"] = "application/json; charset=UTF-8"
-                url = (
-                    f"https://alexa.{domain}/api/np/command"
-                    f"?deviceSerialNumber={serial}&deviceType={dtype}"
-                )
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    if resp.status in (401, 403):
-                        self._connected = False
-                        self._last_error = f"Alexa returned {resp.status}; session likely expired."
-                        return False
-                    if resp.status == 429:
-                        self._last_error = "Alexa API 429: Rate exceeded. Wait 15-60s and retry."
-                        return False
-                    if resp.status >= 400:
-                        text = await resp.text()
-                        self._last_error = f"Alexa np/command {resp.status}: {text[:160]}"
-                        return False
-                    self._last_error = ""
+                ok, status = await self._post_np_command_single(dev, payload)
+                if ok:
                     return True
+                # Stereo Pairs / WHA groups often return 404 "No routes found" on /api/np/command;
+                # fan out to the physical clusterMembers instead (still zero behaviors 429 quota).
+                if status == 404:
+                    serial = str(dev.get("serialNumber") or device_id)
+                    members = self.cluster_member_ids(serial)
+                    if members:
+                        self.last_np_fanned_out = True
+                        is_pause = payload.get("type") == "PauseCommand"
+                        print(
+                            f"[alexa] np/command 404 on group={serial[-10:]}; "
+                            f"trying clusterMembers={[m[-10:] for m in members]}"
+                        )
+                        any_ok = False
+                        for member_id in members:
+                            mdev = self._devices_by_id.get(member_id)
+                            if not mdev:
+                                continue
+                            mok, mstatus = await self._post_np_command_single(mdev, payload)
+                            print(
+                                f"[alexa] np member={member_id[-10:]} "
+                                f"type={payload.get('type')} ok={mok} status={mstatus}"
+                            )
+                            if mok:
+                                any_ok = True
+                                if not is_pause:
+                                    break
+                        if any_ok:
+                            self._last_error = ""
+                            return True
+                return False
             except Exception as exc:
                 self._last_error = str(exc)
                 return False
@@ -590,6 +631,7 @@ class AlexaBridge:
                     "text": text,
                 }
                 await self._post_sequence(dev, "Alexa.TextCommand", payload)
+                self._last_error = ""
                 return True
             except Exception as exc:
                 self._last_error = str(exc)
@@ -620,6 +662,7 @@ class AlexaBridge:
                         },
                     }
                     await self._post_sequence(dev, "Alexa.Operation.SkillConnections.Launch", payload)
+                    self._last_error = ""
                     return True
                 except Exception as exc:
                     msg = str(exc)

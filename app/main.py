@@ -606,7 +606,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 print(f"[alexa] pause confirmed via PlaybackStopped target={target_id[-10:]}")
                 return
 
-        members = bridge.cluster_member_ids(target_id)
+        members = [] if bridge.last_np_fanned_out else bridge.cluster_member_ids(target_id)
         if members:
             print(
                 f"[alexa] PauseCommand no ack on target={target_id[-10:]}; "
