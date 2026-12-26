@@ -57,10 +57,10 @@ class PlayerState:
                 continue
             if t.status != "ready":
                 continue
-            if t.mode != "proxy" and (not t.stored_file or not self.media_store.file_path(t).is_file()):
+            if t.mode not in ("proxy", "direct") and (not t.stored_file or not self.media_store.file_path(t).is_file()):
                 continue
-            # Proxy URLs are short-lived; skip restoring stale remote URLs on restart
-            if t.mode == "proxy":
+            # Proxy/direct URLs are short-lived; skip restoring stale remote URLs on restart
+            if t.mode in ("proxy", "direct"):
                 continue
             self.tracks[t.id] = t
         self.queue = [tid for tid in raw.get("queue", []) if tid in self.tracks]
@@ -294,7 +294,9 @@ class PlayerState:
         self.save()
         return True
 
-    def mark_playback_failed(self, err: dict[str, Any]) -> None:
+    def mark_playback_failed(self, err: dict[str, Any], *, alexa_token: str = "") -> None:
+        if alexa_token:
+            self.select_track_by_alexa_token(alexa_token)
         self.is_playing = False
         self.started_at = None
         self.last_error = json.dumps(err)

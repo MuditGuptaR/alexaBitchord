@@ -148,7 +148,7 @@ class Track:
     error: str = ""
     codec: str = ""
     source: str = "upload"
-    mode: str = "file"  # file | proxy | progressive
+    mode: str = "file"  # file | proxy | direct | progressive
     remote_url: str = ""
     remote_headers: dict[str, str] = field(default_factory=dict)
     expected_bytes: int = 0
@@ -304,6 +304,39 @@ class MediaStore:
             mode="proxy",
             remote_url=remote_url,
             remote_headers=dict(remote_headers),
+            stream_done=True,
+        )
+
+    def new_direct_track(
+        self,
+        *,
+        remote_url: str,
+        mime_type: str,
+        title: str = "",
+        artist: str = "",
+        duration_ms: int = 0,
+        source: str = "bitchord",
+    ) -> Track:
+        track_id = uuid.uuid4().hex[:12]
+        clean_mime = mime_type.split(";", 1)[0].strip().lower() or "audio/mp4"
+        ext = ext_for_mime(clean_mime, remote_url)
+        safe_stem = sanitize_filename(title or track_id, track_id)
+        return Track(
+            id=track_id,
+            title=title.strip() or "Track",
+            artist=artist.strip(),
+            filename=f"{safe_stem}{ext}",
+            stored_file="",
+            stream_token=secrets.token_urlsafe(16),
+            mime_type=PASS_THROUGH_EXTS.get(ext, clean_mime),
+            size_bytes=0,
+            expected_bytes=0,
+            duration_ms=max(0, duration_ms),
+            status="ready",
+            codec="mp3" if ext == ".mp3" else "aac",
+            source=source,
+            mode="direct",
+            remote_url=remote_url,
             stream_done=True,
         )
 
@@ -554,7 +587,7 @@ class MediaStore:
         candidates = [
             t
             for t in tracks.values()
-            if t.mode != "proxy"
+            if t.mode not in ("proxy", "direct")
             and t.status == "ready"
             and t.stream_done
             and t.id not in protected_ids

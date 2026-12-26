@@ -70,6 +70,7 @@ class ProxyUrlBody(BaseModel):
     duration_ms: int = 0
     mime_type: str = "audio/mp4"
     source: str = "bitchord"
+    allow_direct: bool = False
 
 
 class StreamStartBody(BaseModel):
@@ -396,16 +397,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/tracks/url", dependencies=[Depends(require_api_token)])
     async def api_register_proxy_url(body: ProxyUrlBody) -> dict[str, Any]:
-        def _decline(reason: str) -> dict[str, Any]:
+        clean_mime = body.mime_type.lower().split(";", 1)[0].strip()
+        safe_format = clean_mime in PROXY_SAFE_MIMES or ext_for_mime(clean_mime, body.url) in (".mp3", ".m4a", ".aac", ".mp4")
+
+        async def _decline_or_direct(reason: str, *, can_try_direct: bool = False) -> dict[str, Any]:
             host = urlparse(body.url).hostname or ""
+            if (
+                can_try_direct
+                and cfg.allow_direct_echo_url
+                and body.allow_direct
+                and safe_format
+                and body.url.lower().startswith("https://")
+                and len(body.url) <= 8000
+                and await asyncio.to_thread(is_public_http_url, body.url, resolve_dns=True)
+            ):
+                track = media_store.new_direct_track(
+                    remote_url=body.url,
+                    mime_type=clean_mime if clean_mime in PROXY_SAFE_MIMES else "audio/mp4",
+                    title=body.title,
+                    artist=body.artist,
+                    duration_ms=body.duration_ms,
+                    source=body.source or "bitchord",
+                )
+                state.add_track(track, enqueue=True)
+                await broadcast_all()
+                print(
+                    f"[proxy] direct fallback id={track.id} host={host} "
+                    f"mime={track.mime_type} (vps probe: {reason})"
+                )
+                return {"mode": "direct", "track": track.public_dict()}
             print(f"[proxy] declined host={host} mime={clean_mime} reason={reason}")
             return {"mode": "upload_required", "reason": reason}
 
-        clean_mime = body.mime_type.lower().split(";", 1)[0].strip()
-        if clean_mime not in PROXY_SAFE_MIMES and ext_for_mime(clean_mime, body.url) not in (".mp3", ".m4a", ".aac", ".mp4"):
-            return _decline(f"mime requires transcode ({clean_mime})")
+        if not safe_format:
+            return await _decline_or_direct(f"mime requires transcode ({clean_mime})")
         if not await asyncio.to_thread(is_public_http_url, body.url, resolve_dns=True):
-            return _decline("non-public url")
+            return await _decline_or_direct("non-public url")
 
         import aiohttp
 
@@ -416,19 +443,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 url = body.url
                 for _ in range(4):
                     if not await asyncio.to_thread(is_public_http_url, url, resolve_dns=True):
-                        return _decline("redirect blocked")
+                        return await _decline_or_direct("redirect blocked")
                     async with session.get(url, headers=probe_headers, allow_redirects=False) as resp:
                         if resp.status in (301, 302, 303, 307, 308):
                             loc = resp.headers.get("Location", "")
                             if not loc:
-                                return _decline("bad redirect")
+                                return await _decline_or_direct("bad redirect")
                             url = urljoin(url, loc)
                             continue
                         if resp.status not in (200, 206):
-                            return _decline(f"origin HTTP {resp.status}")
+                            return await _decline_or_direct(
+                                f"origin HTTP {resp.status}",
+                                can_try_direct=resp.status in (401, 403, 451),
+                            )
                         resp_mime = resp.headers.get("Content-Type", clean_mime).lower().split(";", 1)[0].strip()
                         if resp_mime and resp_mime not in PROXY_SAFE_MIMES and resp_mime != "application/octet-stream":
-                            return _decline(f"origin content-type {resp_mime}")
+                            return await _decline_or_direct(f"origin content-type {resp_mime}")
                         total = parse_content_range_total(resp.headers.get("Content-Range"))
                         if total <= 0 and resp.status == 200:
                             try:
@@ -438,7 +468,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # Confirm origin actually serves bytes
                         first = await resp.content.read(16)
                         if not first:
-                            return _decline("empty origin body")
+                            return await _decline_or_direct("empty origin body")
                         track = media_store.new_proxy_track(
                             remote_url=url,
                             remote_headers=fwd_headers,
@@ -455,8 +485,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         print(f"[proxy] accepted id={track.id} host={host} mime={track.mime_type} bytes={total}")
                         return {"mode": "proxy", "track": track.public_dict(), "total_bytes": total}
         except Exception as exc:
-            return _decline(f"probe failed: {exc}")
-        return _decline("too many redirects")
+            return await _decline_or_direct(f"probe failed: {exc}", can_try_direct=True)
+        return await _decline_or_direct("too many redirects")
 
     @app.post("/api/tracks/stream/start", dependencies=[Depends(require_api_token)])
     async def api_stream_start(body: StreamStartBody) -> dict[str, Any]:

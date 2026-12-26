@@ -44,6 +44,7 @@ class Settings:
     transcode_bitrate: str
     transcode_sample_rate: int
     pause_text_command: str
+    allow_direct_echo_url: bool
 
     @property
     def cache_max_mb(self) -> int:
@@ -76,4 +77,5 @@ def load_settings() -> Settings:
         transcode_bitrate=os.environ.get("TRANSCODE_BITRATE", "192k").strip() or "192k",
         transcode_sample_rate=_env_int("TRANSCODE_SAMPLE_RATE", 44100),
         pause_text_command=os.environ.get("PAUSE_TEXT_COMMAND", "pause").strip() or "pause",
+        allow_direct_echo_url=_env_bool("ALLOW_DIRECT_ECHO_URL", True),
     )

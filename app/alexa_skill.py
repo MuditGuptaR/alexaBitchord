@@ -5,14 +5,24 @@ from __future__ import annotations
 import json
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 from .media_store import Track
 from .state import PlayerState
 
 
 def build_stream_url(public_base_url: str, host_header: str, track: Track) -> str:
+    if track.mode == "direct" and track.remote_url:
+        return track.remote_url
     base = public_base_url or f"https://{host_header}"
     return f"{base}/stream/{track.stream_token}/{track.filename}"
+
+
+def _safe_log_url(track: Track, url: str) -> str:
+    if track.mode == "direct":
+        host = urlparse(url).hostname or "unknown"
+        return f"direct://{host}/{track.filename}"
+    return url
 
 
 def build_play_directive(
@@ -104,7 +114,7 @@ def _play_current(state: PlayerState, public_base_url: str, host_header: str) ->
         title=track.title,
         artist=track.artist,
     )
-    print(f"[alexa] -> REPLACE_ALL track={track.id} offset_ms={offset} url={url}")
+    print(f"[alexa] -> REPLACE_ALL track={track.id} offset_ms={offset} url={_safe_log_url(track, url)}")
     # Silent start/skip per v1 design
     return play_response(directive, speech=None)
 
@@ -226,7 +236,7 @@ def handle_alexa_payload(
             title=nxt.title,
             artist=nxt.artist,
         )
-        print(f"[alexa] -> ENQUEUE next={nxt.id} url={url}")
+        print(f"[alexa] -> ENQUEUE next={nxt.id} url={_safe_log_url(nxt, url)}")
         return play_response(directive, speech=None), False
 
     if req_type == "AudioPlayer.PlaybackStopped":
@@ -248,8 +258,9 @@ def handle_alexa_payload(
 
     if req_type == "AudioPlayer.PlaybackFailed":
         err = req.get("error") or {}
+        token = str(req.get("token", ""))
         print(f"[alexa] PLAYBACK FAILED: {json.dumps(err)}")
-        state.mark_playback_failed(err)
+        state.mark_playback_failed(err, alexa_token=token)
         return empty_response(), True
 
     if req_type == "System.ExceptionEncountered":
